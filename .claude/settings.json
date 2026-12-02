@@ -5,7 +5,31 @@
   },
   "permissions": {
     "allow": [
-      "Bash(curl -sSL --compressed -o med/pages/*)"
+      "Bash(curl -sSL --compressed -o med/pages/*)",
+      "Bash(python3:*)",
+      "Bash(python:*)",
+      "Bash(pip install:*)",
+      "Bash(node:*)",
+      "Bash(npm:*)",
+      "Bash(curl:*)",
+      "Bash(ls:*)",
+      "Bash(cat:*)",
+      "Bash(mkdir:*)",
+      "Bash(cp:*)",
+      "Bash(grep:*)",
+      "Bash(sed:*)",
+      "Bash(head:*)",
+      "Bash(tail:*)",
+      "Bash(wc:*)",
+      "Bash(unzip:*)",
+      "WebSearch",
+      "WebFetch",
+      "mcp__HF_Spaces__gr1_z_image_turbo_generate",
+      "mcp__HF_Spaces__dynamic_space",
+      "mcp__HF_Spaces__hf_fs",
+      "mcp__Hugging_Face__dynamic_space",
+      "mcp__Hugging_Face__hf_fs",
+      "mcp__Hugging_Face__hf_whoami"
     ]
   }
 }
