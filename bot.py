@@ -4600,14 +4600,8 @@ async def arbnow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         run = await _run_arb_scan(context.bot, chat_id)
     except CSFloatRateLimited as e:
-        if e.is_ip_block:
-            await update.message.reply_text(
-                f"⏸ {e}\nПричина — CSFloat блокирует IP сервера как VPN "
-                "(«disable your VPN or try a different network»). Это не квота, "
-                "ожиданием не лечится."
-            )
-        else:
-            await update.message.reply_text(f"⏸ {e}")
+        # Текст уже объясняет причину (бан адреса или квота) — см. csfloat_client._limited_text.
+        await update.message.reply_text(f"⏸ {e}")
         return
     except CSFloatError as e:
         await update.message.reply_text(f"⚠️ {e}")

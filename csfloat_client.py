@@ -284,6 +284,19 @@ class CSFloatRateLimited(RuntimeError):
         self.is_ip_block = is_ip_block
 
 
+def _limited_text(seconds: float, is_ip_block: bool) -> str:
+    """Текст для чата. Бан адреса сервера — не квота: человек мог неделю ничего
+    не нажимать и всё равно получить 429 на первом же поиске лотов."""
+    if is_ip_block:
+        return (
+            f"CSFloat не пускает поиск лотов с адреса сервера Render (отвечает "
+            f"«отключите VPN») — это бан адреса, а не твои запросы. Поиск лотов "
+            f"на паузе {seconds / 60:.0f} мин; ордера, стаканы и покупки работают. "
+            "Лечится прокси в CSFLOAT_HTTP_PROXY."
+        )
+    return f"CSFloat ответил 429 — запросы приостановлены на {seconds / 60:.0f} мин."
+
+
 _request_lock = asyncio.Lock()
 _last_request_at = 0.0
 _cooldown_until = 0.0  # epoch-секунды: переживает рестарт через storage
@@ -1150,10 +1163,7 @@ async def _do_request(
             seconds, is_ip_block = await _note_429(
                 _header(headers, "Retry-After"), headers, body
             )
-            raise CSFloatRateLimited(
-                f"CSFloat ответил 429 — запросы приостановлены на {seconds / 60:.0f} мин.",
-                is_ip_block=is_ip_block,
-            )
+            raise CSFloatRateLimited(_limited_text(seconds, is_ip_block), is_ip_block=is_ip_block)
         if resp.status in (401, 403):
             body = (await resp.text())[:200]
             # Через прокси 4xx может прийти ОТ ВОРКЕРА, а не от CSFloat, и тогда
@@ -1419,8 +1429,7 @@ async def fetch_listings_page(
                     _header(retry.headers, "Retry-After"), retry.headers, retry.body
                 )
                 raise CSFloatRateLimited(
-                    f"CSFloat ответил 429 — запросы приостановлены на {seconds / 60:.0f} мин.",
-                    is_ip_block=is_ip_block,
+                    _limited_text(seconds, is_ip_block), is_ip_block=is_ip_block
                 ) from None
 
             log.warning(
