@@ -8409,7 +8409,18 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # лишь потому, что за последние сутки их не покупали. Теперь страница
         # первая, а priceoverview спрашивается только про тех, чью страницу
         # получить не вышло.
-        pages = await _steam_histories(verified_names)
+        # /fresh без: у кого цена Steam есть в файлах (котировки или основной
+        # снимок), того живьём не спрашиваем — человек сам выбрал файл. Живой
+        # Steam — только для тех, о ком в файлах нет ничего.
+        ask_live = verified_names
+        if math.isinf(fresh_age):
+            snap = await steam_snapshot.latest()
+            if snap is not None:
+                ask_live = [n for n in verified_names
+                            if snap.quote(n) is None and not snap.price_cents(n)]
+                log.info("orders: /fresh без — цена из файлов у %d, живьём спрашиваю %d",
+                         len(verified_names) - len(ask_live), len(ask_live))
+        pages = await _steam_histories(ask_live) if ask_live else {}
         for name, page in pages.items():
             quote = _quote_from_page(page)
             if quote is not None and quote.age_seconds <= fresh_age:
@@ -9017,8 +9028,9 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"просадки {from_dips}, "
         + (f"по ценам CSFloat {from_csfloat}. " if cf_prices is not None
            else f"каталог {from_catalog}. ")
-        + f"В финал вышло {len(ranked)}, свежая цена Steam (до "
-        f"{_age_label(fresh_age)}) у {checked}."
+        + f"В финал вышло {len(ranked)}, "
+        + (f"цена Steam (из файлов, без срока) у {checked}." if math.isinf(fresh_age)
+           else f"свежая цена Steam (до {_age_label(fresh_age)}) у {checked}.")
     )
     lines.append(
         f"Пороги: прибыль от {limits['profit']:g}%, "
