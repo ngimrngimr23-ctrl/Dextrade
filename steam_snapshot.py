@@ -45,6 +45,7 @@ priceoverview отвечает, поэтому продажи за сутки п
 from __future__ import annotations
 
 import calendar
+import contextvars
 import csv
 import io
 import json
@@ -60,6 +61,19 @@ log = logging.getLogger("steam_bot.snapshot")
 # Старше этого снимок не используется: цены за трое суток уходят настолько,
 # что отбор по ним хуже, чем по прайс-листу, обновляемому каждый час.
 MAX_AGE_HOURS = envcfg.env_float("STEAM_SNAPSHOT_MAX_AGE_H", 72)
+
+# Срок выше можно снять для одного прогона /orders — по желанию человека
+# (/fresh без): тогда цены снимка годятся любого возраста. Контекстная
+# переменная, а не глобальный флаг: снимается только в том прогоне, который
+# её поставил, и не трогает параллельные задачи (/dips, поддержку ордеров).
+_NO_PRICE_LIMIT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "steam_snapshot_no_price_limit", default=False,
+)
+
+
+def lift_price_limit(on: bool = True) -> None:
+    """Снять (или вернуть) срок годности цен снимка в текущем контексте."""
+    _NO_PRICE_LIMIT.set(on)
 
 # Меньше — это не снимок рынка, а обрывок (или чужой файл).
 MIN_ITEMS = 100
@@ -494,7 +508,7 @@ async def current() -> tuple[Snapshot | None, str | None]:
     snapshot = await latest()
     if snapshot is None:
         return None, None
-    if snapshot.age_hours() > MAX_AGE_HOURS:
+    if not _NO_PRICE_LIMIT.get() and snapshot.age_hours() > MAX_AGE_HOURS:
         if snapshot.volumes or snapshot.medians or snapshot.quotes:
             return snapshot._replace(prices={}), None
         return None, (

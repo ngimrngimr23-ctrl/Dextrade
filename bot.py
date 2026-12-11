@@ -48,6 +48,7 @@ import html as html_module
 import io
 import json
 import logging
+import math
 import envcfg
 import buy_orders
 import price_ruler
@@ -5985,11 +5986,15 @@ async def _live_prices_for(
     # Только по просьбе (snapshot_ok): /dips своё окно в полчаса не меняет.
     if snapshot_ok and max_age is not None:
         snap = await steam_snapshot.latest()
-        if snap is not None and snap.quotes:
+        if snap is not None and (snap.quotes or snap.prices):
             for name in names:
                 if name in out:
                     continue
                 quote = snap.quote(name, now)
+                if quote is None and math.isinf(max_age) and snap.price_cents(name):
+                    # /fresh без: нет котировки — берём цену основного снимка,
+                    # какой бы старой она ни была (медиану за сутки он не знает).
+                    quote = (snap.price_cents(name), None, snap.age_hours(now) * 3600)
                 if quote is None or quote[2] > max_age:
                     continue
                 sold = snap.volume(name, now)
@@ -7000,13 +7005,23 @@ def _orders_fresh_seconds(saved: dict) -> float:
     срок годности цен снимка (steam_snapshot.MAX_AGE_HOURS).
     """
     hours = saved.get("fresh_hours")
+    if hours == FRESH_UNLIMITED:
+        return math.inf
     if not hours or hours <= 0:
         return ORDERS_STEAM_MAX_AGE
     return min(float(hours), steam_snapshot.MAX_AGE_HOURS) * 3600
 
 
+# /fresh без — цена Steam годится любого возраста: живая, котировки из файла
+# и цены основного снимка. Хранится как -1 в fresh_hours.
+FRESH_UNLIMITED = -1
+_FRESH_UNLIMITED_WORDS = {"без", "безлимит", "всегда", "любая", "inf", "∞", "unlimited"}
+
+
 def _age_label(seconds: float) -> str:
-    """«30 мин» / «3 ч» — для сообщений про окно свежести."""
+    """«30 мин» / «3 ч» / «без срока» — для сообщений про окно свежести."""
+    if math.isinf(seconds):
+        return "без срока"
     if seconds < 5400:
         return f"{seconds / 60:.0f} мин"
     return f"{round(seconds / 3600, 1):g} ч"
@@ -8183,6 +8198,8 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                       else buy_orders.DEFAULT_MAX_MONTH_SPREAD_PCT),
     }
     fresh_age = _orders_fresh_seconds(saved)
+    # /fresh без: цены снимка Steam годятся любого возраста и в отборе.
+    steam_snapshot.lift_price_limit(math.isinf(fresh_age))
     await update.message.reply_text(
         "Ищу ордера: смотрю арбитраж, просадки и цены CSFloat, читаю стаканы…\n"
         "Сам ничего не ставлю — только по кнопке под отчётом."
@@ -9039,7 +9056,9 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if plan.market_hash_name in blind:
             why = "стакан не прочитан — не знаю, кого перебивать"
         elif not verified_by_name.get(plan.market_hash_name, False):
-            why = (f"цены Steam моложе {_age_label(fresh_age)} нет — "
+            why = ("цены Steam нет ни живой, ни в файлах — только оценка прайс-листа"
+                   if math.isinf(fresh_age) else
+                   f"цены Steam моложе {_age_label(fresh_age)} нет — "
                    "только оценка прайс-листа")
         elif not plan.instant and reach is not None and reach < ORDERS_MIN_REACH:
             why = "заявка ниже витрины в разы — не исполнится"
@@ -9794,6 +9813,9 @@ async def fresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         quotes = snapshot.quotes if snapshot else None
         lines = [f"<b>Окно свежести цены Steam:</b> {_age_label(window)}"
                  + (" (умолчание)" if not saved.get("fresh_hours") else "")]
+        if math.isinf(window) and snapshot is not None and snapshot.prices:
+            lines.append(f"Цены основного снимка тоже годятся: {len(snapshot.prices)} "
+                         f"предметов, снят {snapshot.age_hours():.0f} ч назад")
         if quotes:
             now = time.time()
             ages = sorted(now - row[2] for row in quotes.values())
@@ -9810,11 +9832,22 @@ async def fresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "всегда подходит; если его нет (Steam блокирует адрес бота), берутся "
             "котировки из присланного файла, пока они не старше окна.",
             f"Поменять: <code>/fresh 3</code> — три часа (до {steam_snapshot.MAX_AGE_HOURS:.0f} ч). "
+            "Без ограничений по времени: <code>/fresh без</code>. "
             "Вернуть полчаса: <code>/fresh сброс</code>",
         ]
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
         return
     word = args[0].lower()
+    if word in _FRESH_UNLIMITED_WORDS:
+        await set_order_setting(chat_id, "fresh_hours", FRESH_UNLIMITED)
+        await update.message.reply_text(
+            "Готово: ограничений по времени нет. /orders берёт цену Steam любого "
+            "возраста — живую, из файла котировок или из основного снимка, — а объём "
+            "продаж и медиану из файла тоже без срока.\n"
+            "⚠️ Старая цена Steam может сильно отличаться от сегодняшней: ордер "
+            "встанет по расчёту на неё. Вернуть полчаса: /fresh сброс"
+        )
+        return
     if word in _OFF_WORDS or word in ("сброс", "reset", "default"):
         await set_order_setting(chat_id, "fresh_hours", None)
         await update.message.reply_text(
@@ -9825,7 +9858,7 @@ async def fresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         hours = float(word.replace(",", ".").rstrip("чh"))
     except ValueError:
         await update.message.reply_text(
-            "Не разобрал. Напиши число часов: /fresh 3 (или /fresh сброс)."
+            "Не разобрал. Напиши число часов: /fresh 3, /fresh без или /fresh сброс."
         )
         return
     if not 0.1 <= hours <= steam_snapshot.MAX_AGE_HOURS:
@@ -12489,6 +12522,8 @@ COMMANDS: tuple[Command, ...] = (
         "/fresh — показать окно свежести цены Steam для ордеров\n"
         "/fresh 3 — считать цену свежей 3 часа (нужно, когда живой Steam "
         "молчит и цены берутся из присланного файла котировок)\n"
+        "/fresh без — без ограничений по времени: цена Steam и объём "
+        "любого возраста, из файлов\n"
         "/fresh сброс — вернуть полчаса.",
     ),
     Command(
