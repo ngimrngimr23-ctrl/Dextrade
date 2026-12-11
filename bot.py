@@ -7308,8 +7308,8 @@ def _volumes_required(snapshot, limits: dict) -> bool:
     """
     if not limits.get("volume") or snapshot is None or not snapshot.volumes:
         return False
-    if steam_cooldown_remaining(scope="pricing") <= 0:
-        return False
+    if steam_cooldown_remaining(scope="pricing") <= 0 or STEAM_POOL.available():
+        return False   # priceoverview открыт — прямо или через прокси
     if steam_cooldown_remaining(scope=steam_history.active_scope()) <= 0:
         return False
     return not steam_history.history_api_open()

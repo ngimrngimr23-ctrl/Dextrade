@@ -652,10 +652,18 @@ async def _get_with_retry(session: aiohttp.ClientSession, url: str, params: dict
     # а остальные семь продолжали долбить Steam через пул — то есть ровно во
     # время бана, продлевая его. У priceoverview лимит не только поадресный,
     # так что «на другом адресе можно» здесь не работает.
-    if steam_cooldown_remaining(scope="pricing") > 0:
+    #
+    # Исключение — есть свободный прокси. Кулдаун области ставится за 429 с
+    # прямого адреса Render, который у Steam в бане неделями, и без этого
+    # исключения прокси не получал бы ни одного запроса: каждый прогон
+    # упирался бы в паузу, выставленную прямому адресу.
+    if steam_cooldown_remaining(scope="pricing") > 0 and not STEAM_POOL.available():
         raise RateLimited()
 
-    routes: list[str | None] = [None]  # прямой маршрут пробуем первым
+    # Есть прокси — идём сразу через него, мимо прямого адреса. Адрес Render у
+    # Steam на priceoverview в бане (2026-11..12: 429 на каждый запрос), и
+    # прямая попытка лишь ставила кулдаун. Трафика запрос ест около 6 КБ.
+    routes: list[str | None] = [] if STEAM_POOL.enabled() else [None]
     tries_left = min(max(1, len(STEAM_POOL)), STEAM_RETRY_CAP)
 
     last_status: int | None = None
