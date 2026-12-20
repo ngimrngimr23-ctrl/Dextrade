@@ -65,7 +65,7 @@ from urllib.parse import quote
 
 import aiohttp
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import RetryAfter, TimedOut
+from telegram.error import Conflict, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -13355,6 +13355,17 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     прокси или кусок куки, а сообщение в Telegram — это уже наружу.
     """
     exc = context.error
+    if (isinstance(exc, Conflict) and not WEBHOOK_BASE_URL
+            and "webhook" in str(exc).lower()):
+        # Мы на long-polling (VPS), а вебхук на себя поставила чужая копия
+        # (Render). PTB сам снимает вебхук только при старте — снимаем и тут,
+        # иначе каждый getUpdates до перезапуска будет падать с Conflict.
+        log.warning("Telegram: вебхук поставила другая копия бота — снимаю, работаю на polling")
+        try:
+            await context.bot.delete_webhook()
+        except Exception as e:
+            log.warning("delete_webhook не удался: %s", e)
+        return
     log.exception("необработанная ошибка", exc_info=exc)
 
     chat_id = None
@@ -13492,9 +13503,36 @@ def _build_application(token: str):
     return app
 
 
+def _moved_to_vps() -> bool:
+    """
+    Бот переехал на VPS (deploy/vps_enabled = on), а этот процесс — на Render.
+
+    Копии на Render (основная и запасные) деплоятся из того же main. Если хоть
+    одна осталась не приостановленной, она ставит вебхук на себя и отнимает
+    Telegram у VPS: 2026-12-20 af2z и dextrade-1 через минуту после переезда
+    сделали ровно это, и VPS получал Conflict на каждый getUpdates.
+    """
+    if not os.environ.get("RENDER"):
+        return False
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "deploy", "vps_enabled"), encoding="utf-8") as f:
+            flag = f.read().strip()
+    except OSError:
+        return False
+    return flag == "on"
+
+
 def main():
     token = os.environ["TG_BOT_TOKEN"]
     _start_health_server()
+    if _moved_to_vps():
+        # Только health-check, чтобы Render не крутил перезапуски; к Telegram
+        # не подключаемся вовсе — ни вебхуком, ни polling.
+        log.warning("Бот работает на VPS (deploy/vps_enabled = on) — эта копия на Render "
+                    "в Telegram не подключается. Приостанови сервис на Render.")
+        threading.Event().wait()
+        return
     app = _build_application(token)
 
     use_webhook = bool(WEBHOOK_BASE_URL)
