@@ -37,7 +37,9 @@ log = logging.getLogger("steam_bot.proxy")
 # Разделители: запятая, точка с запятой, пробелы и переводы строк. Пробел в
 # списке — самая вероятная опечатка при вставке в поле Render, поэтому режем
 # по любому из них, а не только по запятой.
-_SPLIT_RE = re.compile(r"[\s,;]+")
+# Литеральное «\n» тоже разделитель: в .env на VPS многострочное значение
+# переменной записано через \n, и systemd отдаёт его как есть, обратной чертой.
+_SPLIT_RE = re.compile(r"(?:[\s,;]|\\n)+")
 
 # Схемы, которые умеет aiohttp. SOCKS5 требует отдельного пакета aiohttp-socks,
 # которого в requirements нет, — молча купить SOCKS-порт слишком легко.
@@ -94,7 +96,11 @@ def validate(url: str) -> str | None:
             "только http/https. Возьми у провайдера HTTP-порт (обычно тот же хост, "
             "другой номер порта)"
         )
-    if not parsed.hostname or not parsed.port:
+    try:
+        port = parsed.port
+    except ValueError:   # «8989x» — urlsplit бросает, а не возвращает None
+        port = None
+    if not parsed.hostname or not port:
         return "не разобрать хост и порт — нужен формат http://логин:пароль@хост:порт"
     return None
 
