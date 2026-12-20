@@ -217,8 +217,22 @@ log = logging.getLogger("steam_bot")
 # лежал в main, процесс перезапустился через минуту после пуша, а работал всё
 # равно старый код, и понять это удалось только по фразе в чате. Одна строка в
 # логе отвечает на вопрос сразу.
-DEPLOYED_COMMIT = os.environ.get("RENDER_GIT_COMMIT", "")[:7] or "неизвестно (не Render?)"
-DEPLOYED_BRANCH = os.environ.get("RENDER_GIT_BRANCH", "")
+def _git_commit() -> str:
+    """Коммит из самой папки с кодом — на VPS (deploy/), где RENDER_GIT_COMMIT нет."""
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return out.stdout.strip()
+    except Exception:
+        return ""
+
+
+DEPLOYED_COMMIT = (os.environ.get("RENDER_GIT_COMMIT", "")[:7] or _git_commit()
+                   or "неизвестно")
+DEPLOYED_BRANCH = os.environ.get("RENDER_GIT_BRANCH", "") or ("main" if not os.environ.get("RENDER") else "")
 
 
 def deployed_version() -> str:

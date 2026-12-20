@@ -1,0 +1,17 @@
+[Unit]
+Description=Dextrade Telegram bot (CS2 arbitrage)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dextrade
+WorkingDirectory=/opt/dextrade
+EnvironmentFile=/opt/dextrade/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/dextrade/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

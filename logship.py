@@ -111,9 +111,11 @@ _chunk_counter = 0
 # основная (af2z) и запасная (dextrade-1) коммитили в одну и ту же секунду,
 # GitHub принимал один коммит, второй получал 409 и ждал следующей отгрузки,
 # где всё повторялось, — куски основной копии не доезжали по полчаса.
+# На VPS адреса Render нет — метку задаёт LOG_COPY_TAG (deploy/setup_vps.sh ставит dextrade-vps).
 COPY_TAG = re.sub(
     r"[^a-z0-9-]", "",
-    (urlsplit(os.environ.get("RENDER_EXTERNAL_URL", "")).hostname or "").split(".")[0].lower(),
+    (os.environ.get("LOG_COPY_TAG", "")
+     or (urlsplit(os.environ.get("RENDER_EXTERNAL_URL", "")).hostname or "").split(".")[0]).lower(),
 )[:32]
 # Сколько раз повторить запись, когда GitHub отказал из-за одновременного
 # коммита другой копии (409) или совпавшего имени (422), и сколько секунд ждать.
