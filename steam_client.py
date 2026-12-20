@@ -354,7 +354,7 @@ async def load_persisted_cooldown() -> None:
     рестарта процесса. Вызывать один раз при старте бота, до первого
     обращения к Steam.
     """
-    from storage import get_steam_cooldown
+    from storage import get_steam_cooldown, steam_cooldown_owner
 
     for scope in KNOWN_SCOPES:
         try:
@@ -363,6 +363,14 @@ async def load_persisted_cooldown() -> None:
             log.exception("не смог загрузить сохранённый кулдаун Steam (%s)", scope)
             continue
         if not persisted:
+            continue
+        owner = steam_cooldown_owner()
+        if persisted.get("owner") != owner:
+            # Пауза чужого адреса (другой копии бота или старой записи без
+            # метки) — нашему IP она ничего не говорит.
+            if (persisted.get("cooldown_until") or 0) > time.time():
+                log.info("Steam (%s): пауза в базе от копии %s — у этой копии (%s) другой "
+                         "адрес, не наследую", scope, persisted.get("owner") or "без метки", owner)
             continue
         state = _cooldown_state(scope)
         state["cooldown_until"] = persisted.get("cooldown_until", 0.0)
@@ -398,6 +406,7 @@ async def reset_cooldown(scope: str) -> float:
 
 async def note_steam_429(
     scope: str = "listings", headers: dict | None = None, *, escalate: bool = True,
+    via_proxy: bool = False,
 ) -> float:
     """
     Зафиксировать 429 в указанной области. Возвращает длину кулдауна для неё.
@@ -418,6 +427,15 @@ async def note_steam_429(
     забаненный IP им нельзя.
     """
     state = _cooldown_state(scope)
+
+    # 429 пришёл через ПРОКСИ — это отказ чужому адресу (у ротируемого прокси
+    # он новый на каждый запрос), а не бан нашего. Наш прямой адрес он не
+    # характеризует: лестницу пауз не наращиваем и остальные области не
+    # придерживаем. 2026-12-20 один 429 через прокси на листингах остановил на
+    # полчаса цены, инвентарь и историю, а одиночный 429 priceoverview через
+    # прокси стал «третьим подряд» и дал паузу 120 мин.
+    if via_proxy:
+        escalate = False
 
     # Эскалация — не чаще раза в ESCALATION_DEBOUNCE_SECONDS.
     #
@@ -470,7 +488,10 @@ async def note_steam_429(
     state["last_429_at"] = time.time()
     await _persist_cooldown(scope)
 
-    await _apply_collateral_cooldown(scope)
+    if via_proxy:
+        log.info("Steam (%s): 429 был через прокси — остальные области не придерживаю", scope)
+    else:
+        await _apply_collateral_cooldown(scope)
     return seconds
 
 
@@ -1157,7 +1178,9 @@ async def fetch_all_listings(
                 if direct_noted:
                     seconds = steam_cooldown_remaining("listings")
                 else:
-                    seconds = await note_steam_429(scope="listings", headers=dict(resp.headers))
+                    seconds = await note_steam_429(
+                        scope="listings", headers=dict(resp.headers), via_proxy=bool(route),
+                    )
                 raise SteamRateLimited(
                     f"Steam ответил 429 (Too Many Requests) — это временный бан IP, "
                     f"который продлевается от новых попыток, поэтому не ретраю. "
@@ -1186,13 +1209,19 @@ async def fetch_all_listings(
                     # площадки. Для беты /render/ перестаёт быть JSON-API и
                     # отдаёт SSR-страницу — ни заголовки, ни прокси, ни смена
                     # IP это не исправят, помогает только выход из бета-теста.
+                    # С ноября 2026 так отвечают ВСЕМ анонимным запросам:
+                    # кука bMarketOptOut=1 больше не помогает. Старый формат
+                    # отдаётся только залогиненному аккаунту, у которого в
+                    # браузере нажато «вернуть старый формат».
                     raise RuntimeError(
-                        "Steam отдал HTML-страницу новой (бета) торговой площадки вместо JSON. "
-                        "Похоже, аккаунт, чьи куки заданы в STEAM_LOGIN_SECURE, включён в бета-тест "
-                        "Steam Market — для беты легаси-эндпоинт /render/ больше не отдаёт JSON. "
-                        "Зайди в браузере под ЭТИМ аккаунтом, нажми «Выйти из бета-теста торговой "
-                        "площадки», заново экспортируй куки и обнови их на Render. "
-                        f"Начало ответа: {snippet!r}"
+                        "Steam отдал страницу нового маркета вместо JSON: старый формат лотов "
+                        "он отдаёт только аккаунту, вернувшему старый вид маркета. "
+                        + ("Куки в STEAM_LOGIN_SECURE есть, но аккаунт на новом маркете — зайди "
+                           "под ним в браузере, нажми «вернуть старый формат» и обнови куки "
+                           if STEAM_LOGIN_SECURE else
+                           "Куки аккаунта не заданы — впиши их: на VPS "
+                           "sudo bash /opt/dextrade/deploy/set_steam_cookies.sh. ")
+                        + f"Начало ответа: {snippet!r}"
                     )
                 raise RuntimeError(
                     f"Steam вернул не JSON, а {content_type!r}. "

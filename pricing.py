@@ -790,7 +790,8 @@ async def _get_with_retry(session: aiohttp.ClientSession, url: str, params: dict
                 "— кулдаун ставлю, но счётчик не наращиваю: попытка была нечестной",
                 label, proxy_refusals,
             )
-        await note_steam_429(scope="pricing", headers={}, escalate=fair)
+        await note_steam_429(scope="pricing", headers={}, escalate=fair,
+                             via_proxy=steam_429_through_proxy)
     raise RateLimited()
 
 

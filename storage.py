@@ -1725,9 +1725,24 @@ async def get_steam_cooldown(scope: str) -> Optional[dict]:
     return _local_steam_cooldown_load().get(scope)
 
 
+def steam_cooldown_owner() -> str:
+    """
+    Чей адрес заработал паузу Steam: метка копии (LOG_COPY_TAG на VPS, хост
+    Render). Пауза — свойство IP, и копия на другом адресе её не наследует:
+    2026-12-20 бот на VPS поднял из базы паузы адреса Render и первые 40 минут
+    не трогал Steam, который новому адресу отвечал 200.
+    """
+    copy = os.environ.get("LOG_COPY_TAG", "").strip()
+    if not copy:
+        url = os.environ.get("RENDER_EXTERNAL_URL", "")
+        copy = url.split("//", 1)[-1].split(".", 1)[0]
+    return copy or "local"
+
+
 async def set_steam_cooldown(scope: str, cooldown_until: float, consecutive_429: int) -> None:
     value = json.dumps(
-        {"cooldown_until": cooldown_until, "consecutive_429": consecutive_429}, ensure_ascii=False
+        {"cooldown_until": cooldown_until, "consecutive_429": consecutive_429,
+         "owner": steam_cooldown_owner()}, ensure_ascii=False
     )
 
     if REDIS_ENABLED:

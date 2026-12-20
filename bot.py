@@ -12867,7 +12867,8 @@ async def _on_startup(app: Application):
         log.info("доступ: бот отвечает только чатам %s", sorted(ALLOWED_CHAT_IDS))
     else:
         log.error("доступ: ALLOWED_CHAT_IDS не задан — бот отвечает ЛЮБОМУ в Telegram, "
-                  "включая ордера на твой CSFloat-ключ. Задай свой chat_id в Render.")
+                  "включая ордера на твой CSFloat-ключ. Задай свой chat_id: на VPS — строка "
+                  "ALLOWED_CHAT_IDS=\"<chat_id>\" в /opt/dextrade/.env, потом перезапуск бота.")
 
     # ДО всего остального, что может тронуть Steam (prewarm, автоскан) —
     # восстанавливаем кулдаун после 429, если рестарт застал его активным.

@@ -640,8 +640,9 @@ class ProxyPool:
         self._cooldowns[proxy] = max(self._cooldowns.get(proxy, 0.0), time.time() + seconds)
         self._note_sideline_reason(proxy, reason)
         log.warning(
-            "%s: адрес %s отложен на %.0f мин%s. Свободно ещё %d из %d",
-            self.name, mask(proxy), seconds / 60,
+            "%s: адрес %s отложен на %s%s. Свободно ещё %d из %d",
+            self.name, mask(proxy),
+            f"{seconds:.0f} с" if seconds < 90 else f"{seconds / 60:.0f} мин",
             f" ({reason})" if reason else "",
             len(self.available()), len(self.proxies),
         )
