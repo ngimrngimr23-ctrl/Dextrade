@@ -114,6 +114,10 @@ def _resolve_market_hash_name(sticker_key: str, overrides: dict, catalog: dict) 
     if sticker_key in overrides:
         return overrides[sticker_key], True
 
+    # Новый маркет отдаёт готовое название, сопоставлять нечего.
+    if sticker_key.startswith("Sticker | "):
+        return sticker_key, True
+
     if sticker_key in catalog:
         return catalog[sticker_key], True
 
@@ -896,38 +900,23 @@ async def _price_from_item_page(market_hash_name: str) -> SteamMarketPrice | Non
 
 async def _lowest_price_from_listings(market_hash_name: str) -> SteamMarketPrice | None:
     """
-    Нижняя цена в стакане — из листингов (/render/) вместо priceoverview.
+    Нижняя цена продажи — из стакана Steam, когда priceoverview недоступен.
 
-    Steam отдаёт лоты отсортированными от дешёвых к дорогим (см. докстринг
-    steam_client.fetch_all_listings), поэтому цена первого лота и есть lowest —
-    ровно то же число, что даёт priceoverview.lowest_price.
-
-    Чего здесь НЕТ: медианы и объёма продаж за сутки. Медиана арбитражу не
-    нужна (он считает по lowest), а ликвидность и так определяется по окнам
-    прайс-листа и по reference.quantity от CSFloat — см. bot._fill_steam_prices.
-    Возвращаем volume=None честно, а не нулём: «не знаем» и «не продаётся» —
-    разные вещи, и на этом уже обжигались.
-
-    Запросов столько же, сколько у priceoverview: один на предмет. Дороже он
-    только по трафику (страница листингов против крошечного JSON), но входящий
-    трафик на Render бесплатен.
+    Число то же, что priceoverview.lowest_price (цена с комиссией), а лимит у
+    стакана намного мягче. Медианы и объёма продаж в нём нет, поэтому честное
+    None, а не ноль: «не знаем» и «не продаётся» — разные вещи.
     """
-    from steam_client import fetch_all_listings  # локально: steam_client импортирует pricing
+    from steam_client import fetch_order_book  # локально: steam_client импортирует pricing
 
     try:
-        listings = await fetch_all_listings(market_hash_name, max_listings=1)
-    except Exception as e:
-        log.info("цена из листингов: %s — не получилось (%s)", market_hash_name, e)
+        book = await fetch_order_book(market_hash_name)
+    except Exception as e:  # noqa: BLE001
+        log.info("цена из стакана: %s — не получилось (%s)", market_hash_name, e)
         return None
-
-    prices = [l.price for l in listings if l.price and l.price > 0]
-    if not prices:
+    if not book.sell:
         return None
-    lowest = min(prices)
-    log.info(
-        "цена из листингов: %s — $%.2f (priceoverview недоступен, взяли из /render/)",
-        market_hash_name, lowest,
-    )
+    lowest = book.sell[0][0] / 100
+    log.info("цена из стакана: %s — $%.2f (priceoverview недоступен)", market_hash_name, lowest)
     return SteamMarketPrice(lowest=lowest, median=None, volume=None)
 
 

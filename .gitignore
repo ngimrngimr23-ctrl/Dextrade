@@ -15,6 +15,7 @@ steam_cooldown_local.json
 price_ruler_local.json
 bot_orders_local.json
 steam_snapshot_local.json
+market_watch_local_*
 
 # Кэши, которые бот скачивает/собирает сам при работе
 sticker_catalog_cache.json

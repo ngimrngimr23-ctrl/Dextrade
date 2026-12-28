@@ -43,14 +43,17 @@ Cookie на steamcommunity.com (код воркера не в этом репо�
 import asyncio
 import contextvars
 import heapq
+import json
 import logging
 import envcfg
 import os
 import re
 import time
 import urllib.parse
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import aiohttp
 
@@ -68,7 +71,7 @@ log = logging.getLogger("steam_bot.steam_client")
 
 APP_ID = 730  # CS2 / CS:GO
 RENDER_COUNT = 100  # максимум, который отдаёт Steam за раз
-DEFAULT_MAX_LISTINGS = 100  # автосканы (/scanfile, вотчлист) смотрят столько самых дешёвых лотов = ровно 1 запрос на предмет
+DEFAULT_MAX_LISTINGS = 100  # сколько самых дешёвых лотов смотреть у предмета, если не сказано иначе
 
 # --- Рейт-лимит Steam ---------------------------------------------------
 # Изначально стояло 4 сек (по опыту сообщества), потом временно подняли до
@@ -752,6 +755,7 @@ class Listing:
     # inspect-ссылки, локально (cs_inspect.sticker_wears). None — неизвестен:
     # старая ссылка или число наклеек в ней не сошлось со страницей.
     sticker_wear: list[float] | None = None
+    listing_id: str | None = None  # номер лота на маркете
 
 
 def market_hash_name_from_url(url: str) -> str:
@@ -773,6 +777,28 @@ def render_url(market_hash_name: str, start: int) -> str:
         f"https://steamcommunity.com/market/listings/{APP_ID}/{encoded}/render/"
         f"?query=&start={start}&count={RENDER_COUNT}&country=US&language=english&currency=1"
     )
+
+
+def listings_api_url(market_hash_name: str, start: int) -> str:
+    """
+    Запрос порции лотов, которым пользуется сама страница нового маркета. Логин и
+    куки не нужны. disableGrouping обязателен: без него Steam ждёт вместо
+    названия код группы и отвечает пустым списком (проверено 2026-12-28).
+    """
+    query = [{
+        "appid": APP_ID, "strItemName": market_hash_name, "start": start,
+        "disableGrouping": True, "filters": {}, "accessoryFilters": {}, "propertyFilters": {},
+    }]
+    return _market_query_url("actions", "QueryListingsForItem", query)
+
+
+def _market_query_url(path: str, method: str, args: list) -> str:
+    packed = urllib.parse.quote(json.dumps(args, ensure_ascii=False, separators=(",", ":")), safe="")
+    return f"https://steamcommunity.com/market/{path}?q={method}&qp={packed}"
+
+
+# Так страница помечает свои запросы данных; без пометки отвечает так же.
+_MARKET_HEADERS = {"x-valve-request-type": "queryAction", "Accept": "application/json"}
 
 
 def _build_request(steam_url: str) -> tuple[str, dict | None]:
@@ -838,43 +864,21 @@ _UA_HINTS = {
 }
 
 
-def _ajax_headers(market_hash_name: str) -> dict:
-    """
-    Заголовки AJAX-запроса к легаси-эндпоинту /render/ — именно так его дёргает
-    штатный фронтенд Steam Market (он написан на Prototype.js, отсюда
-    X-Prototype-Version и X-Requested-With).
-
-    Прошлая версия просила 'Accept: text/html,...' — то есть буквально сама
-    просила у Steam HTML вместо JSON; это было ошибкой, здесь исправлено.
-    """
-    return {
-        "User-Agent": _UA,
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Language": "en-US,en;q=0.9",
-        "X-Requested-With": "XMLHttpRequest",
-        "X-Prototype-Version": "1.7",
-        "Referer": item_page_url(market_hash_name),
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-        **_UA_HINTS,
-    }
-
-
-# Признаки того, что Steam отдал страницу НОВОЙ (бета) торговой площадки вместо
-# JSON легаси-эндпоинта. Бета включается на аккаунт/сессию, и для неё /render/
-# перестаёт быть JSON-эндпоинтом — никакими заголовками/IP/прокси это не лечится,
-# нужно выйти из бета-теста на том аккаунте, чьи куки использует бот.
-_BETA_PAGE_MARKERS = ("/ssr/", "DesktopUI", "<!DOCTYPE html")
-
-
 async def fetch_all_listings(
     market_hash_name: str,
     max_listings: int | None = DEFAULT_MAX_LISTINGS,
     request_interval: float | None = None,
+    *,
+    start_at: int = 0,
+    on_page=None,
 ) -> list[Listing]:
     """
-    Тянем страницы листингов для предмета и парсим цену + стикеры каждого лота.
+    Тянем порции лотов предмета (QueryListingsForItem нового маркета): цена,
+    наклейки, их износ, инспект-ссылка.
+
+    start_at — с какого по счёту лота начать; max_listings — сколько лотов взять.
+    on_page(новые лоты, есть ли ещё, строк в порции) — вызывается после каждой порции: если
+    следующая упадёт, вызывающий уже знает, что успели посмотреть.
 
     Steam отдаёт лоты отсортированными от дешёвых к дорогим, поэтому первые
     max_listings уже покрывают все реалистичные офферы — дальше идут лоты
@@ -882,19 +886,7 @@ async def fetch_all_listings(
     вообще всё (может быть много страниц на популярных предметах).
     """
     listings: list[Listing] = []
-    cookie = steam_cookie_header()
-
-    def _with_cookie(headers: dict) -> dict:
-        return {**headers, "Cookie": cookie} if cookie else headers
-
-    # Про логин — по STEAM_LOGIN_SECURE, а не по непустому заголовку: в нём
-    # всегда есть bMarketOptOut=1, и прежнее «куки=есть» печаталось даже без
-    # входа в аккаунт — по логу нельзя было понять, анонимно ли мы ходим.
-    log.info(
-        "fetch_all_listings: предмет %r, прокси=%s, куки Steam-сессии=%s",
-        market_hash_name, STEAM_PROXY_URL or "нет (прямой запрос)",
-        "есть" if STEAM_LOGIN_SECURE else "нет (анонимно)",
-    )
+    seen_ids: set[str] = set()
 
     raise_if_cooling_down()
 
@@ -930,24 +922,12 @@ async def fetch_all_listings(
     steam_refused = steam_cooldown_remaining("listings") > 0
     # Поставили ли уже паузу прямому адресу в этом вызове (см. ветку 429).
     direct_noted = False
-    start = 0
-    total_count = None
-    while total_count is None or start < total_count:
-        if max_listings is not None and start >= max_listings:
-            break
-        steam_url = render_url(market_hash_name, start)
-        final_url, params = _build_request(steam_url)
-        # Через прокси куку аккаунта НЕ шлём: steamLoginSecure привязан к
-        # сессии, и один логин, гуляющий по резидентным адресам, выглядит
-        # как кража сессии. Публичному /render/ логин не нужен, достаточно
-        # bMarketOptOut=1 (см. steam_cookie_header).
-        headers = (
-            _ajax_headers(market_hash_name)
-            if route
-            else _with_cookie(_ajax_headers(market_hash_name))
-        )
-        if route:
-            headers = {**headers, "Cookie": "bMarketOptOut=1"}
+    start = start_at
+    more = True
+    while more and (max_listings is None or start - start_at < max_listings):
+        final_url, params = _build_request(listings_api_url(market_hash_name, start))
+        # Куки аккаунта этому запросу не нужны, и через прокси им ходить нельзя.
+        headers = _MARKET_HEADERS
 
         await throttle_steam_request(scope="listings", lane=route or "", interval=request_interval)
 
@@ -1195,40 +1175,7 @@ async def fetch_all_listings(
                 STEAM_POOL.mark_ok(route)
             resp.raise_for_status()
 
-            content_type = resp.headers.get("Content-Type", "")
-            log.info(
-                "fetch_all_listings: start=%s -> HTTP %s, Content-Type=%r, итоговый URL=%s",
-                start, resp.status, content_type, resp.url,
-            )
-            if "application/json" not in content_type:
-                body = await resp.text()
-                snippet = body[:300].replace("\n", " ").strip()
-                if any(marker in body[:2000] for marker in _BETA_PAGE_MARKERS):
-                    # Самый частый и неочевидный случай: аккаунт, чьи куки
-                    # использует бот, включён в бета-тест новой торговой
-                    # площадки. Для беты /render/ перестаёт быть JSON-API и
-                    # отдаёт SSR-страницу — ни заголовки, ни прокси, ни смена
-                    # IP это не исправят, помогает только выход из бета-теста.
-                    # С ноября 2026 так отвечают ВСЕМ анонимным запросам:
-                    # кука bMarketOptOut=1 больше не помогает. Старый формат
-                    # отдаётся только залогиненному аккаунту, у которого в
-                    # браузере нажато «вернуть старый формат».
-                    raise RuntimeError(
-                        "Steam отдал страницу нового маркета вместо JSON: старый формат лотов "
-                        "он отдаёт только аккаунту, вернувшему старый вид маркета. "
-                        + ("Куки в STEAM_LOGIN_SECURE есть, но аккаунт на новом маркете — зайди "
-                           "под ним в браузере, нажми «вернуть старый формат» и обнови куки "
-                           if STEAM_LOGIN_SECURE else
-                           "Куки аккаунта не заданы — впиши их: на VPS "
-                           "sudo bash /opt/dextrade/deploy/set_steam_cookies.sh. ")
-                        + f"Начало ответа: {snippet!r}"
-                    )
-                raise RuntimeError(
-                    f"Steam вернул не JSON, а {content_type!r}. "
-                    f"Начало ответа: {snippet!r}"
-                )
-
-            data = await resp.json()
+            text = await resp.text()
         except aiohttp.ClientPayloadError as e:
             # Тело ответа оборвалось на середине: заголовки пришли, HTTP 200
             # получен, Content-Length пообещал N байт, а соединение закрылось
@@ -1261,14 +1208,183 @@ async def fetch_all_listings(
         finally:
             await resp_ctx.__aexit__(None, None, None)
 
-        total_count = data.get("total_count", 0)
-        html = data.get("results_html", "")
-        listings.extend(_parse_listings_html(html))
-
-        start += RENDER_COUNT
-        # паузы между страницами держит throttle_steam_request() выше
+        page, more, rows = parse_listings_page(text)
+        size = _note_traffic(text, bool(route))
+        log.info(
+            "лоты: %s с %d-го — %d шт., дальше %s, ≈%.0f КБ, %s",
+            market_hash_name, start, rows, "есть" if more else "нет", size / 1024,
+            "через прокси" if route else "напрямую",
+        )
+        fresh = [l for l in page if l.listing_id not in seen_ids]
+        seen_ids.update(l.listing_id for l in page)
+        listings.extend(fresh)
+        if on_page is not None:
+            on_page(fresh, more, rows)
+        if not rows:
+            break
+        start += rows
+        # паузы между порциями держит throttle_steam_request() выше
 
     return listings
+
+
+# Сколько лотов пришло, по маршрутам, байт. Оценка: Steam отдаёт ответ сжатым, а
+# aiohttp показывает уже распакованный, поэтому сжимаем сами и меряем результат.
+_traffic = {"direct": 0, "proxy": 0}
+
+
+def _note_traffic(text: str, via_proxy: bool) -> int:
+    size = len(zlib.compress(text.encode("utf-8"), 6))
+    _traffic["proxy" if via_proxy else "direct"] += size
+    return size
+
+
+def traffic_totals() -> dict[str, int]:
+    """Накопленный трафик запросов лотов (сжатый, оценка). Только растёт."""
+    return dict(_traffic)
+
+
+# Коды свойств лота в новом маркете (проверено на живом ответе 2026-12-28).
+_PROP_INSPECT_HEX = 6
+_PROP_STICKER_WEAR = 4
+_STICKER_PREFIX = "Sticker | "
+
+
+def parse_listings_page(text: str) -> tuple[list[Listing], bool, int]:
+    """(лоты порции, есть ли следующие, сколько строк прислал Steam). Ошибка Steam или чужая валюта — исключение."""
+    global _parse_sample
+    try:
+        data = json.loads(text)["data"]
+        code = data["eResult"]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError(
+            f"Steam ответил на запрос лотов не тем, что ждали. Начало ответа: {scrub(text[:200])!r}"
+        ) from None
+    if code != 1:
+        # 10 — Steam занят (Busy): бывает разово, добор в конце прогона повторит.
+        raise RuntimeError(f"Steam не отдал лоты: код {code} (временный сбой площадки)")
+    rows = data.get("listings") or []
+    _parse_totals["blocks"] += len(rows)
+    out: list[Listing] = []
+    foreign = set()
+    for row in rows:
+        try:
+            if not row.get("unPrice") or (row.get("asset") or {}).get("amount") == 0:
+                continue  # уже продан
+            if row["eCurrency"] != 1:
+                foreign.add(row["eCurrency"])
+                continue
+            out.append(_parse_listing_row(row))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            if _parse_sample is None:
+                _parse_sample = scrub(json.dumps(row, ensure_ascii=False)[:400])
+                log.warning("разбор лотов: строка не разобрана (%s: %s). Образец: %s",
+                            type(e).__name__, e, _parse_sample)
+    if foreign and not out:
+        raise RuntimeError(
+            f"Steam отдал цены не в долларах (валюта {sorted(foreign)}) — смотрит на страну "
+            "адреса, с которого пришёл запрос. Нужен прокси США"
+        )
+    _parse_totals["listings"] += len(out)
+    _parse_totals["with_stickers"] += sum(1 for l in out if l.stickers)
+    return out, bool(data.get("more")), len(rows)
+
+
+def _parse_listing_row(row: dict) -> Listing:
+    asset = row.get("asset") or {}
+    description = row.get("description") or {}
+    stickers, wear = [], []
+    for part in asset.get("asset_accessories") or []:
+        name = (part.get("description") or {}).get("market_hash_name") or ""
+        if not name.startswith(_STICKER_PREFIX):
+            continue  # брелок
+        stickers.append(name)
+        wear.append(next((
+            float(p["float_value"]) for p in part.get("parent_relationship_properties") or []
+            if p.get("propertyid") == _PROP_STICKER_WEAR and p.get("float_value") is not None
+        ), None))
+
+    # Ссылка приходит шаблоном: %propid:6% — место для свойства 6 (данные экземпляра).
+    values = {p.get("propertyid"): p for p in asset.get("asset_properties") or []}
+    link = next((a["link"] for a in description.get("actions") or []
+                 if "csgo_econ_action_preview" in (a.get("link") or "")), None)
+    if link:
+        hex_value = (values.get(_PROP_INSPECT_HEX) or {}).get("string_value")
+        link = link.replace("%listingid%", str(row["listingid"])).replace(
+            "%assetid%", str(asset.get("assetid") or asset.get("id") or ""))
+        if hex_value:
+            link = link.replace(f"%propid:{_PROP_INSPECT_HEX}%", hex_value)
+
+    if stickers and any(w is None for w in wear):
+        wear = cs_inspect.sticker_wears(link)
+        if wear is not None and len(wear) != len(stickers):
+            wear = None
+    return Listing(
+        price=(int(row["unPrice"]) + int(row.get("unFee") or 0)) / 100,
+        stickers=stickers, inspect_link=link, sticker_wear=wear if stickers else None,
+        listing_id=str(row["listingid"]),
+    )
+
+
+# --- Стакан ---------------------------------------------------------------
+
+class OrderBook(NamedTuple):
+    sell: list[tuple[int, int]]  # (цена в центах, лотов), от дешёвых
+    buy: list[tuple[int, int]]   # (цена в центах, заявок), от дорогих
+
+
+BOOK_REQUEST_INTERVAL = envcfg.env_float("BOOK_REQUEST_INTERVAL", 0.17)
+BOOK_COOLDOWN_SECONDS = 10 * 60
+_book_blocked_until = 0.0
+_BOOK_LANE = "стакан"
+
+
+def book_cooldown_remaining() -> float:
+    return max(0.0, _book_blocked_until - time.time())
+
+
+async def fetch_order_book(market_hash_name: str) -> OrderBook:
+    """
+    Стакан предмета — напрямую, без прокси. Лимит у него свой, намного мягче, чем у
+    лотов (2026-12-28: 60 подряд за 10 секунд, работает и во время бана на лотах),
+    поэтому и пауза после 429 своя: чужие области она не трогает.
+    """
+    global _book_blocked_until
+    if book_cooldown_remaining() > 0:
+        raise SteamRateLimited(
+            f"Steam ответил 429 на запрос стакана — пауза ещё {book_cooldown_remaining() / 60:.0f} мин."
+        )
+    await throttle_steam_request(scope="book", lane=_BOOK_LANE, interval=BOOK_REQUEST_INTERVAL)
+    final_url, params = _build_request(_market_query_url("orderbook", "Load", [APP_ID, market_hash_name]))
+    async with get_session().get(
+        final_url, params=params, headers=_MARKET_HEADERS, timeout=aiohttp.ClientTimeout(total=20),
+    ) as resp:
+        if resp.status == 429:
+            _book_blocked_until = time.time() + BOOK_COOLDOWN_SECONDS
+            log.warning("стакан: Steam ответил 429 — пауза %d мин", BOOK_COOLDOWN_SECONDS // 60)
+            raise SteamRateLimited(
+                f"Steam ответил 429 на запрос стакана — пауза {BOOK_COOLDOWN_SECONDS // 60} мин."
+            )
+        resp.raise_for_status()
+        text = await resp.text()
+    return parse_order_book(text)
+
+
+def parse_order_book(text: str) -> OrderBook:
+    try:
+        answer = json.loads(text)["data"]
+        book = answer["data"] if answer.get("success") else None
+        currency = book["eCurrency"]
+        sell, buy = book["rgCompactSellOrders"], book["rgCompactBuyOrders"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise RuntimeError(
+            f"Steam не отдал стакан. Начало ответа: {scrub(text[:200])!r}") from None
+    if currency != 1:
+        raise RuntimeError(f"Steam отдал стакан не в долларах (валюта {currency})")
+    return OrderBook(
+        sell=sorted(zip(sell[::2], sell[1::2])),
+        buy=sorted(zip(buy[::2], buy[1::2]), reverse=True),
+    )
 
 
 # Что разбор увидел за прогон. Считаем здесь, потому что это единственное

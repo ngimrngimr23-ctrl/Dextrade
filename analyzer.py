@@ -124,6 +124,7 @@ def find_offers(
     max_price: float | None = None,
     listing_floats: dict[str, float] | None = None,
     min_sticker_ratio: float | None = None,
+    floor_price: float | None = None,
 ) -> list[Offer]:
     """
     streak_max_markup_pct: отдельный порог наценки для "стрик"-лотов (от
@@ -135,7 +136,9 @@ def find_offers(
     подставляются в оффер справочно, чтобы показать флоат в сообщении.
     """
     listing_floats = listing_floats or {}
-    floor_price = _floor_price(listings)
+    # Передают, когда listings — порция из середины списка: её первый лот не самый дешёвый.
+    if floor_price is None:
+        floor_price = _floor_price(listings)
     _offer_limits.update(
         {
             "набор от $": min_stickers_value,
@@ -255,6 +258,7 @@ def find_float_offers(
     max_markup_pct: float | None = None,
     float_low_min: float = 0.0,
     float_high_max: float = 1.0,
+    floor_price: float | None = None,
 ) -> list[Offer]:
     """
     Отдельная, не связанная со стикерами подборка — лот интересен, если его
@@ -277,7 +281,9 @@ def find_float_offers(
     редким флоатом, а не просто дорогим лотом, который продавец и так продаёт
     по honest-цене за редкость. None — без ограничения по цене (как раньше).
     """
-    floor_price = _floor_price(listings)
+    # Передают, когда listings — порция из середины списка: её первый лот не самый дешёвый.
+    if floor_price is None:
+        floor_price = _floor_price(listings)
 
     offers = []
     for listing in listings:

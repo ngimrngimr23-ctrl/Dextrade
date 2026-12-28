@@ -1,0 +1,188 @@
+"""
+Что открывать на новом маркете Steam: стакан смотрим у всех, лоты — только там,
+где в нём появилось новое.
+
+ЗАЧЕМ. С ноября 2026 старого /render/ нет. Новый маркет отдаёт лоты порциями
+(QueryListingsForItem) под жёстким лимитом, а стакан (orderbook) — лёгкий, около
+3 КБ, и почти без лимита: 2026-12-28 прошло 60 запросов подряд за 10 секунд, в
+том числе с адреса, которому страницы маркета в это время отвечали 429. Стакан не
+знает про наклейки, зато по нему видно, на какой цене прибавился лот, и какой он
+по счёту от самого дешёвого. Значит, можно открыть ровно ту порцию, где он лежит.
+
+ЧТО ПОМНИМ. По предмету — «просмотрено»: {цена в центах: сколько лотов по этой
+цене уже видели}. Новое — там, где в стакане лотов больше, чем просмотрено. Первый
+проход отдельного режима не требует: у нового предмета не просмотрено ничего,
+поэтому открываются все DEPTH_LOTS самых дешёвых, порция за порцией.
+
+Состояние лежит в файле рядом с ботом, а не в Upstash: пишется оно каждый прогон,
+а у Upstash месячный лимит команд. Потеря файла — это повторный первый проход, не
+поломка.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+import envcfg
+
+log = logging.getLogger("steam_bot.market_watch")
+
+STATE_DIR = Path(__file__).parent
+
+# Сколько самых дешёвых лотов предмета держим под наблюдением — столько же,
+# сколько смотрел старый /render/.
+DEPTH_LOTS = max(1, envcfg.env_int("WATCH_DEPTH_LOTS", 100))
+# Сколько порций лотов открыть за один прогон. Остальное не теряется: оно
+# останется непросмотренным и попадёт в следующий прогон.
+PAGES_PER_RUN = max(1, envcfg.env_int("WATCH_PAGES_PER_RUN", 300))
+# Лоты, доехавшие до DEPTH_LOTS снизу (дешёвые над ними раскупили), не новые —
+# просто раньше были глубже. Ради одного-двух порцию не открываем, копим.
+TAIL_MIN_LOTS = 10
+DEFAULT_PAGE_LOTS = 20
+MISS_LIMIT = 3
+
+Ladder = list[tuple[int, int]]  # [(цена в центах, сколько лотов)], от дешёвых
+
+
+def _tiers(ladder: Ladder):
+    """(цена, номер первого лота, сколько лотов этой цены входит в DEPTH_LOTS)."""
+    rank = 0
+    for price, count in ladder:
+        if rank >= DEPTH_LOTS:
+            return
+        yield price, rank, min(count, DEPTH_LOTS - rank)
+        rank += count
+
+
+class WatchState:
+    """Просмотренное по предметам. Меняется только из цикла событий бота."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.items: dict[str, dict] = {}
+        self.page_lots = DEFAULT_PAGE_LOTS
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.page_lots = int(raw.get("page_lots") or DEFAULT_PAGE_LOTS)
+            self.items = {
+                name: {"seen": {int(p): int(n) for p, n in rec["seen"].items()},
+                       "miss": {int(p): int(n) for p, n in rec.get("miss", {}).items()},
+                       "done": bool(rec.get("done"))}
+                for name, rec in raw["items"].items()
+            }
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("market_watch: состояние не прочитано (%s) — начинаю первый проход заново",
+                        type(e).__name__)
+            self.items = {}
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps({
+                "saved_at": int(time.time()), "page_lots": self.page_lots, "items": self.items,
+            }, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log.warning("market_watch: состояние не записано: %s", e)
+
+    def _rec(self, name: str) -> dict:
+        return self.items.setdefault(name, {"seen": {}, "miss": {}, "done": False})
+
+    def is_done(self, name: str) -> bool:
+        """Первый проход по предмету закончен."""
+        return bool(self.items.get(name, {}).get("done"))
+
+    def note_page_size(self, lots: int) -> None:
+        if lots > 0:
+            self.page_lots = lots
+
+    def plan(self, name: str, ladder: Ladder, low: int | None = None,
+             high: int | None = None) -> list[int]:
+        """
+        С каких номеров (start) открыть порции, чтобы увидеть всё непросмотренное
+        среди DEPTH_LOTS самых дешёвых. low/high — границы цены из настроек чата:
+        лот вне их всё равно не пройдёт отбор, и трафик на него не тратим.
+        """
+        rec = self._rec(name)
+        now = dict(ladder)
+        # Проданное забываем, иначе новый лот по той же цене не был бы виден.
+        seen = rec["seen"] = {p: min(n, now[p]) for p, n in rec["seen"].items() if p in now}
+        edge = max(seen, default=0)
+
+        fresh: list[tuple[int, int]] = []  # (номер первого, сколько подряд открыть)
+        tail: list[tuple[int, int]] = []
+        for price, rank, target in _tiers(ladder):
+            if (low is not None and price < low) or (high is not None and price > high):
+                continue
+            if target > seen.get(price, 0):
+                # Порядок лотов внутри одной цены неизвестен: новый может стоять
+                # где угодно, поэтому открываем цену целиком.
+                (tail if rec["done"] and price > edge else fresh).append((rank, target))
+
+        if sum(n for _, n in tail) >= TAIL_MIN_LOTS:
+            fresh += tail
+        if not fresh:
+            if not tail:
+                rec["done"] = True
+            return []
+
+        starts: list[int] = []
+        covered = -1
+        for first, count in fresh:
+            position = max(first, covered + 1)
+            while position < first + count:
+                starts.append(position)
+                covered = position + self.page_lots - 1
+                position = covered + 1
+        return starts
+
+    def mark(self, name: str, ladder: Ladder, returned: dict[int, int]) -> None:
+        """Порция пришла. returned — сколько лотов по каждой цене дали порции этого прогона."""
+        seen = self._rec(name)["seen"]
+        for price, _, target in _tiers(ladder):
+            if price in returned:
+                seen[price] = min(target, max(seen.get(price, 0), returned[price]))
+
+    def finish(self, name: str, ladder: Ladder, starts: list[int], returned: dict[int, int]) -> None:
+        """
+        Все порции из plan() открыты. Стакан и список лотов у Steam обновляются не
+        одновременно: лот, который в стакане уже есть, в порцию мог не попасть.
+        Такую цену проверяем ещё раз в следующий прогон, но не больше MISS_LIMIT
+        раз — иначе вечное расхождение открывало бы предмет каждый прогон.
+        """
+        rec = self._rec(name)
+        misses = rec["miss"]
+        for price, rank, target in _tiers(ladder):
+            if not any(s < rank + target and rank < s + self.page_lots for s in starts):
+                continue
+            if rec["seen"].get(price, 0) >= target:
+                misses.pop(price, None)
+                continue
+            misses[price] = misses.get(price, 0) + 1
+            if misses[price] >= MISS_LIMIT:
+                del misses[price]
+                rec["seen"][price] = target
+        if returned:
+            rec["done"] = True
+
+    def forget_except(self, names) -> None:
+        """Убрать предметы, которых больше нет в списках."""
+        keep = set(names)
+        for name in [n for n in self.items if n not in keep]:
+            del self.items[name]
+
+
+_states: dict[int, WatchState] = {}
+
+
+def state(chat_id: int) -> WatchState:
+    """Свой у каждого чата: пороги разные, и просмотренное одним другому не показывали."""
+    if chat_id not in _states:
+        _states[chat_id] = WatchState(STATE_DIR / f"market_watch_local_{chat_id}.json")
+    return _states[chat_id]

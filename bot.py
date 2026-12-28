@@ -81,6 +81,8 @@ from steam_client import (
     set_steam_priority,
     MIN_REQUEST_INTERVAL,
     fetch_all_listings,
+    fetch_order_book,
+    traffic_totals as steam_traffic_totals,
     market_hash_name_from_url,
     render_url,
     _parse_listings_html,
@@ -113,6 +115,7 @@ from pricing import (
     STEAM_POOL,
 )
 import analyzer
+import market_watch
 from analyzer import (
     find_offers, find_float_offers, find_arbitrage_offers,
     Offer, STREAK_THRESHOLD, STEAM_FEE_MULTIPLIER,
@@ -141,9 +144,7 @@ from storage import (
     get_float_watchlist,
     get_hot_watchlist,
     set_hot_watchlist,
-    get_rotation,
     set_rotation_cursor,
-    set_cold_per_cycle,
     set_float_watchlist,
     get_watch_paused,
     set_watch_paused,
@@ -198,7 +199,6 @@ import price_history
 import logsetup
 import logship
 import scan_errors
-import scan_plan
 import scan_profile
 import proxy_pool
 import sih_client
@@ -792,6 +792,7 @@ async def _compute_offers(
     check_floats: bool = True,
     settings: ScanSettings | None = None,
     profile=None,
+    floor_price: float | None = None,
 ):
     """
     Общая логика для /scan, /scanfile и автоскана вотчлиста: цены стикеров -> офферы.
@@ -805,6 +806,9 @@ async def _compute_offers(
     settings — уже прочитанные настройки чата. Прогон вотчлиста читает их один
     раз на весь список и передаёт сюда; кто не передал, прочтёт сам (см.
     ScanSettings — там же, зачем это вообще понадобилось).
+
+    floor_price — цена голого скина, если listings начинаются не с самого дешёвого
+    лота (автоскан открывает порции из середины списка).
     """
     if settings is None:
         settings = await _load_scan_settings(chat_id)
@@ -835,6 +839,7 @@ async def _compute_offers(
                     max_markup_pct=float_markup,
                     float_low_min=settings.float_low_min if settings.float_low_min is not None else 0.0,
                     float_high_max=settings.float_high_max if settings.float_high_max is not None else 1.0,
+                    floor_price=floor_price,
                 )
                 # /setpricefilter — про любой оффер, не только стикерный: без этого
                 # находки по флоату приходили и за $1800 при фильтре до $100.
@@ -849,7 +854,7 @@ async def _compute_offers(
             offers = find_offers(
                 listings, sticker_prices, min_value, max_markup,
                 streak_max_markup_pct=streak_markup, min_price=min_price, max_price=max_price,
-                min_sticker_ratio=sticker_ratio,
+                min_sticker_ratio=sticker_ratio, floor_price=floor_price,
             )
         if offers:
             matched_links = {o.inspect_link for o in offers if o.inspect_link}
@@ -1664,13 +1669,11 @@ async def _hot_status_lines(chat_id: int) -> list[str]:
     sticker_items = await get_watchlist(chat_id)
     float_items = await get_float_watchlist(chat_id)
     total = len(set(sticker_items) | set(float_items) | set(hot))
-    _, cold_per_cycle = await _rotation_settings(chat_id, set(hot))
-    lines = scan_plan.describe_cycle(
-        hot_count=len(hot), cold_count=max(total - len(hot), 0),
-        cold_per_cycle=cold_per_cycle,
-        request_interval=MIN_REQUEST_INTERVAL,
-        gap_minutes=await _get_watch_interval(chat_id),
-    )
+    lines = [
+        f"Приоритетных: {len(hot)}, всего в списках: {total}.",
+        "Цены каждый прогон проверяются у всех. Если новых лотов больше, чем бот "
+        "успевает открыть за прогон, приоритетные идут первыми.",
+    ]
 
     if hot:
         settings = await _load_scan_settings(chat_id)
@@ -1709,12 +1712,9 @@ async def hot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     /hot -2                  — убрать второй (или /hot убрать 2)
     /hot очистить            — очистить, вернуться к обычному обходу
     /hot файл                — прислать список файлом
-    /hot остальные 60        — сколько НЕприоритетных брать за цикл
 
-    Зачем отдельный список. Время цикла равно (предметы × пауза) — измерено на
-    живых прогонах с точностью 0.2%. Значит добавить предметов «сверх» нельзя:
-    бюджет запросов фиксирован, и приоритет означает перераспределение, а не
-    прибавку. Приоритетные идут каждый цикл, остальные — по кругу.
+    Стаканы проверяются у всех предметов каждый прогон; приоритетные первыми
+    получают место, когда новых лотов больше, чем порций на прогон.
     """
     chat_id = update.effective_chat.id
     args = list(context.args)
@@ -1738,29 +1738,9 @@ async def hot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     if action == "rest":
-        rest = args[1:]
-        if not rest:
-            return await update.message.reply_text(
-                "Сколько НЕприоритетных предметов брать за цикл?\n"
-                "Пример: /hot остальные 60. Ноль или «все» — без ротации, "
-                "каждый цикл проверяются все."
-            )
-        word = rest[0].lower()
-        if word in ("все", "всё", "all", "0"):
-            await set_cold_per_cycle(chat_id, 0)
-        else:
-            try:
-                value = int(float(word))
-            except ValueError:
-                return await update.message.reply_text(
-                    f"{rest[0]!r} — не число. Пример: /hot остальные 60"
-                )
-            if value < 1:
-                return await update.message.reply_text(
-                    "Должно быть от 1. Убрать ротацию: /hot остальные все"
-                )
-            await set_cold_per_cycle(chat_id, value)
-        return await update.message.reply_text("\n".join(await _hot_status_lines(chat_id)))
+        return await update.message.reply_text(
+            "Эта настройка больше не нужна: цены теперь проверяются у всех предметов каждый прогон."
+        )
 
     if action in ("list", "file") or not args:
         hot = await get_hot_watchlist(chat_id)
@@ -2331,6 +2311,7 @@ _TEMPORARY_MARKERS = (
     "connection reset",
     "timeout",
     "таймаут",
+    "временный сбой",
 )
 
 
@@ -2384,6 +2365,8 @@ async def _watchlist_scan_item(
     request_interval: float | None = None,
     settings: ScanSettings | None = None,
     stats: "_ScanStats | None" = None,
+    ladder: market_watch.Ladder,
+    starts: list[int],
 ) -> bool:
     """
     Возвращает True, если нашлись НОВЫЕ офферы (не присылавшиеся этому чату
@@ -2395,12 +2378,41 @@ async def _watchlist_scan_item(
 
     request_interval — пауза между запросами к Steam (у ручного скана она
     короче фоновой, см. MANUAL_REQUEST_INTERVAL).
+
+    ladder — стакан продаж предмета, starts — с каких номеров открыть порции
+    лотов (см. market_watch: смотрим только то, чего ещё не видели).
     """
     t0 = time.perf_counter()
+    watch = market_watch.state(chat_id)
+    listings: list = []
+    returned: dict[int, int] = {}
+    ids: set[str] = set()
+
+    def on_page(page: list, more: bool, rows: int) -> None:
+        if more:
+            watch.note_page_size(rows)
+        for listing in page:
+            if listing.listing_id in ids:
+                continue
+            ids.add(listing.listing_id)
+            listings.append(listing)
+            cents = round(listing.price * 100)
+            returned[cents] = returned.get(cents, 0) + 1
+
+    stopped: SteamRateLimited | None = None
     try:
-        listings = await fetch_all_listings(market_hash_name, request_interval=request_interval)
-    except SteamRateLimited:
-        raise
+        for start in starts:
+            await fetch_all_listings(
+                market_hash_name, max_listings=1, request_interval=request_interval,
+                start_at=start, on_page=on_page,
+            )
+        if ladder and not returned:
+            raise RuntimeError("Steam прислал пустой список лотов, хотя в стакане они есть")
+    except SteamRateLimited as e:
+        # Уже открытые порции не выбрасываем: досмотрим их и остановимся.
+        if not listings:
+            raise
+        stopped = e
     except Exception as e:
         log.warning("watchlist: %s (chat_id=%s): %s", market_hash_name, chat_id, e)
         if stats is not None:
@@ -2409,6 +2421,7 @@ async def _watchlist_scan_item(
             # чтобы показать причину в чате (см. scan_errors). Счётчик failed
             # note_error двигает сам.
             stats.note_error(market_hash_name, e)
+        # Порции до сбоя не отмечены просмотренными — придут в следующий прогон.
         return False
 
     if stats is not None:
@@ -2420,6 +2433,7 @@ async def _watchlist_scan_item(
         chat_id, listings, min_value, max_markup,
         check_stickers=check_stickers, check_floats=check_floats,
         settings=settings, profile=stats,
+        floor_price=ladder[0][0] / 100 if ladder else None,
     )
 
     new_offers: list = []
@@ -2451,6 +2465,12 @@ async def _watchlist_scan_item(
             stats.count("sent")
         stats.count("items")
 
+    # Отмечаем только теперь: сорвись отбор или отправка — лоты посмотрим снова.
+    watch.mark(market_hash_name, ladder, returned)
+    if stopped is not None:
+        raise stopped
+    watch.finish(market_hash_name, ladder, starts, returned)
+
     # Пусто — молчим: автоскан идёт постоянно, и сообщение «ничего не нашлось»
     # на каждый предмет превратило бы его в спам.
     return sent
@@ -2476,33 +2496,85 @@ class WatchlistScanReport(NamedTuple):
     lanes: int = 0
     retries: dict = None
     lock_wait: float = 0.0
+    note: str = ""
 
 
-async def _rotation_settings(chat_id: int, hot_names: set) -> tuple[int, int | None]:
+class _BookPass(NamedTuple):
+    """Итог обхода стаканов: что открывать и что сказать об этом в отчёте."""
+
+    jobs: list          # (предмет, стикеры, флоат, стакан, с каких номеров открыть)
+    checked: int        # у скольких предметов прочитан стакан
+    waiting: int        # предметов, которым не хватило лимита порций на прогон
+    errors: list        # (предмет, исключение)
+    seconds: float
+
+
+async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSettings) -> _BookPass:
     """
-    (курсор, сколько «остальных» за цикл) с подстановкой значения по умолчанию.
+    Стаканы всех предметов плана -> порции лотов, которые стоит открыть.
 
-    Значение по умолчанию подставляется, ТОЛЬКО когда приоритетный список
-    непуст: иначе ротация включилась бы сама собой у всех, кто про неё не
-    просил, и часть вотчлиста молча перестала бы проверяться каждый прогон.
+    Порядок при нехватке лимита: сначала предметы, где первый проход уже закончен
+    (у них непросмотренное — это новые лоты), потом приоритетные, потом остальные.
     """
-    cursor, cold_per_cycle = await get_rotation(chat_id)
-    if hot_names and cold_per_cycle is None:
-        cold_per_cycle = scan_plan.DEFAULT_COLD_PER_CYCLE
-    return cursor, cold_per_cycle
+    started = time.perf_counter()
+    watch = market_watch.state(chat_id)
+    # Те же границы цены, что проверит отбор (/setpricefilter).
+    low = math.floor(settings.min_price * 100) if settings.min_price is not None else None
+    high = math.ceil(settings.max_price * 100) if settings.max_price is not None else None
+
+    found: list = []
+    errors: list = []
+    checked = 0
+    queue = list(reversed(plan))
+    blocked: list[SteamRateLimited] = []
+
+    async def worker() -> None:
+        nonlocal checked
+        while queue and not blocked:
+            name, check_stickers, check_floats = queue.pop()
+            try:
+                book = await fetch_order_book(name)
+            except SteamRateLimited as e:
+                blocked.append(e)
+                return
+            except Exception as e:  # noqa: BLE001 — один предмет не должен ронять обход
+                errors.append((name, e))
+                continue
+            checked += 1
+            ladder = book.sell[:market_watch.DEPTH_LOTS]
+            was_done = watch.is_done(name)
+            starts = watch.plan(name, ladder, low, high)
+            if starts:
+                found.append((not was_done, name not in hot_names,
+                              (name, check_stickers, check_floats, ladder, starts)))
+
+    await asyncio.gather(*(worker() for _ in range(4)))
+    if blocked and not found:
+        raise blocked[0]
+
+    found.sort(key=lambda entry: entry[:2])
+    jobs, pages = [], 0
+    for _, _, job in found:
+        # Первый берём всегда: иначе предмет дороже лимита ждал бы вечно.
+        if jobs and pages + len(job[4]) > market_watch.PAGES_PER_RUN:
+            break
+        jobs.append(job)
+        pages += len(job[4])
+    result = _BookPass(jobs, checked, len(found) - len(jobs), errors, time.perf_counter() - started)
+    log.info(
+        "watchlist: стаканы — прочитано %d из %d за %.0f с (ошибок %d%s), новое у %d, "
+        "открываю %d порций у %d предметов, ждут следующего прогона %d",
+        checked, len(plan), result.seconds, len(errors), ", прервано 429" if blocked else "",
+        len(found), pages, len(jobs), result.waiting,
+    )
+    return result
 
 
 # Что именно прогонять. Один явный параметр вместо набора флагов: режимов три,
 # и от них зависит и состав плана, и двигать ли курсор круга.
-# Сколько предметов брать в один автопрогон. Ноль/пусто — без ограничения
-# (прежнее поведение). Ручные /scan и /scanall не трогает: там человек сам
-# попросил весь список и вправе получить его целиком вместе с 429.
-WATCH_MAX_ITEMS = envcfg.env_int("WATCH_MAX_ITEMS", 0) or scan_plan.DEFAULT_MAX_ITEMS_PER_CYCLE
-
-
-SCAN_CYCLE = "cycle"  # автопрогон: приоритетные + кусок остальных, курсор двигается
-SCAN_ALL = "all"      # /scanall: весь список, курсор не трогаем
-SCAN_HOT = "hot"      # /scan: только приоритетные, курсор не трогаем
+SCAN_CYCLE = "cycle"  # автопрогон: весь список
+SCAN_ALL = "all"      # /scanall: весь список
+SCAN_HOT = "hot"      # /scan: только приоритетные
 
 
 async def _run_watchlist_scan(
@@ -2574,8 +2646,6 @@ async def _run_watchlist_scan_body(
     # Steam ОДИН раз и проверяем сразу по обоим критериям — иначе платили бы
     # двумя запросами за одни и те же лоты. Порядок: сначала обычный вотчлист,
     # затем предметы, которые нужны только под флоат.
-    # Переменная называется plan, а не scan_plan: одноимённый модуль уже
-    # импортирован, и совпадение имён здесь ломало бы вызов его функции.
     hot_names = set(bundle["hot_items"])
 
     # Приоритетные проверяются на флоат ВСЕГДА, даже если их нет в /float.
@@ -2596,35 +2666,10 @@ async def _run_watchlist_scan_body(
     sticker_set = set(sticker_items)
     plan += [(name, False, True) for name in float_items if name not in sticker_set]
 
-    # Приоритетные — каждый цикл, остальные по кругу. Пока приоритетный список
-    # пуст, split_cycle возвращает план как есть, то есть поведение прежнее.
-    # Суть размена описана в scan_plan: бюджет запросов фиксирован, и
-    # «проверять горячее чаще» означает «проверять холодное реже».
-    # Ротация — только у автопрогона. Ручные команды называются «сканировать
-    # всё» и «сканировать приоритетные», и должны делать ровно это: отдавать
-    # человеку шестую часть списка в ответ на /scanall значило бы врать
-    # названием команды. Курсор круга ручные прогоны не двигают.
-    full_size = len(plan)
-
     if mode == SCAN_HOT:
         plan = [entry for entry in plan if entry[0] in hot_names]
-    elif mode == SCAN_CYCLE:
-        cursor, cold_per_cycle = await _rotation_settings(chat_id, hot_names)
-        # Бюджет адреса. Steam пропускает с одного IP около сотни запросов за
-        # окно, а предмет — это один запрос: живой лог показывал обрыв ровно
-        # на сотом предмете, раз за разом. Упереться в потолок дорого — 429 не
-        # просто рвёт прогон, он ставит кулдаун с удвоением, — поэтому лучше
-        # честно взять меньше и докрутить остаток следующим циклом.
-        plan, next_cursor = scan_plan.split_cycle(
-            plan, hot_names, cursor, cold_per_cycle, max_items=WATCH_MAX_ITEMS,
-        )
-        if len(plan) != full_size:
-            log.info(
-                "watchlist: chat_id=%s цикл — %d из %d предметов "
-                "(приоритетных %d, курсор %d→%d)",
-                chat_id, len(plan), full_size, len(hot_names), cursor, next_cursor,
-            )
-            await set_rotation_cursor(chat_id, next_cursor)
+    # Автопрогон берёт весь список: стаканы читаются за минуты, а лоты открываются
+    # только там, где появилось новое.
 
     if not plan:
         return None
@@ -2638,6 +2683,19 @@ async def _run_watchlist_scan_body(
 
         stats = _ScanStats()
         started = time.perf_counter()
+        watch = market_watch.state(chat_id)
+        if mode == SCAN_ALL:
+            watch.forget_except(name for name, _, _ in plan)
+        try:
+            books = await _read_books(chat_id, plan, hot_names, settings)
+        except SteamRateLimited as e:
+            log.warning("watchlist: chat_id=%s стаканы недоступны: %s", chat_id, e)
+            if mode != SCAN_CYCLE:
+                await bot.send_message(chat_id=chat_id, text=f"⏸ Скан остановлен: {e}")
+            return None
+        for name, exc in books.errors:
+            stats.note_error(name, exc)
+        traffic_before = steam_traffic_totals()
         take_throttle_wait()  # обнуляем счётчик пауз перед прогоном
         # Внешние вызовы считаем разностью монотонных счётчиков: точек выхода в
         # сеть много, и протаскивать профайлер в каждую значило бы переписать
@@ -2652,7 +2710,7 @@ async def _run_watchlist_scan_body(
         take_lock_wait()  # обнуляем счётчик очереди на полосу перед прогоном
 
         queue: asyncio.Queue = asyncio.Queue()
-        for entry in plan:
+        for entry in books.jobs:
             queue.put_nowait(entry)
 
         found_any = False
@@ -2663,7 +2721,7 @@ async def _run_watchlist_scan_body(
             nonlocal found_any
             while not rate_limit_hit:
                 try:
-                    market_hash_name, check_stickers, check_floats = queue.get_nowait()
+                    market_hash_name, check_stickers, check_floats, ladder, starts = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
                 try:
@@ -2672,6 +2730,7 @@ async def _run_watchlist_scan_body(
                         check_stickers=check_stickers, check_floats=check_floats,
                         request_interval=request_interval,
                         settings=settings, stats=stats,
+                        ladder=ladder, starts=starts,
                     )
                 except SteamRateLimited as e:
                     # Влетели в рейт-лимит Steam. Останавливаем весь прогон:
@@ -2701,7 +2760,7 @@ async def _run_watchlist_scan_body(
         # Параллельность нужна не чтобы просить чаще, а чтобы не простаивать:
         # пока по одному предмету идёт разбор ответа и походы в Upstash,
         # запрос по следующему уже в пути.
-        workers = min(SCAN_CONCURRENCY, len(plan))
+        workers = min(SCAN_CONCURRENCY, max(1, len(books.jobs)))
         await asyncio.gather(*(worker() for _ in range(workers)))
 
         # Второй заход по упавшим предметам.
@@ -2717,9 +2776,10 @@ async def _run_watchlist_scan_body(
         # второй раз — это не заминка, а поломка, и повторять её значит жечь
         # запросы впустую.
         if not rate_limit_hit and stats.errors and STEAM_POOL.available():
+            by_name = {entry[0]: entry for entry in books.jobs}
             retryable = [
                 (name, exc) for name, exc in stats.errors
-                if _looks_temporary(exc)
+                if _looks_temporary(exc) and name in by_name
             ]
             if retryable:
                 log.info(
@@ -2736,7 +2796,6 @@ async def _run_watchlist_scan_body(
                 ]
                 stats.failed -= len(retryable)
 
-                by_name = {name: entry for entry in plan for name in (entry[0],)}
                 for name in failed_names:
                     entry = by_name.get(name)
                     if entry is not None:
@@ -2746,6 +2805,12 @@ async def _run_watchlist_scan_body(
                     "watchlist: добор закончен — из %d повторённых снова упало %d",
                     len(retryable), stats.failed,
                 )
+
+        watch.save()
+        traffic = {k: v - traffic_before[k] for k, v in steam_traffic_totals().items()}
+        unfinished = sum(1 for name, _, _ in plan if not watch.is_done(name))
+        note = _scan_note(books, len(plan), stats, unfinished, traffic)
+        log.info("watchlist: %s", note.replace("\n", " | "))
 
         elapsed = time.perf_counter() - started
         throttle_wait = take_throttle_wait()
@@ -2916,20 +2981,38 @@ async def _run_watchlist_scan_body(
             # steam_client, но сюда приходит ЛЮБОЕ исключение SteamRateLimited,
             # в том числе из мест, куда чистку однажды забудут добавить. Один
             # пароль от прокси так уже уехал в переписку.
-            await bot.send_message(
-                chat_id=chat_id,
-                text=scan_errors.scrub(f"⏸ Автоскан остановлен на «{market_hash_name}»: {e}"),
-            )
+            # Автоскан упирается в ту же стену каждые несколько минут — пишем раз в час.
+            last = _last_stop_notice.get(chat_id, float("-inf"))
+            if mode != SCAN_CYCLE or time.monotonic() - last >= SCAN_REPORT_EVERY_SECONDS:
+                _last_stop_notice[chat_id] = time.monotonic()
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=scan_errors.scrub(f"⏸ Автоскан остановлен на «{market_hash_name}»: {e}"),
+                )
         return WatchlistScanReport(
             found_any=found_any, items=stats.items, profile=stats, wall=elapsed,
             workers=workers, throttle=throttle_wait,
             interval=request_interval if request_interval is not None else MIN_REQUEST_INTERVAL,
             # Прямой адрес плюс пул: столько исходящих полос было доступно, и
             # именно между ними делится пауза троттлинга.
-            lanes=used_lanes, retries=run_retries, lock_wait=lock_wait,
+            lanes=used_lanes, retries=run_retries, lock_wait=lock_wait, note=note,
         )
     finally:
         _watchlist_running.discard(chat_id)
+
+
+def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, traffic: dict) -> str:
+    lines = [
+        f"Цены проверил у {books.checked} из {planned}, лоты открыл у {stats.items} "
+        f"({stats.listings} лотов, с наклейками {stats.with_stickers})."
+    ]
+    if unfinished:
+        lines.append(f"Первый глубокий проход: осталось {unfinished} предмет(ов), продолжу в следующем прогоне.")
+    elif books.waiting:
+        lines.append(f"На {books.waiting} предмет(ов) не хватило лимита, посмотрю в следующем прогоне.")
+    if traffic["proxy"]:
+        lines.append(f"Трафик прокси ≈{traffic['proxy'] / 1024 / 1024:.1f} МБ.")
+    return "\n".join(lines)
 
 
 def _format_scan_done(report: "WatchlistScanReport") -> str:
@@ -2952,12 +3035,38 @@ def _format_scan_done(report: "WatchlistScanReport") -> str:
 
     if failed and not report.items:
         head = f"Готово: проверить не удалось ни одного предмета из {attempted}."
+    elif report.found_any:
+        head = "Готово: есть новые находки — см. выше."
     else:
-        tail = "есть новые находки — см. выше." if report.found_any else "ничего подходящего не нашлось."
-        head = f"Готово: проверено {report.items} предмет(ов), {tail}"
+        head = "Готово: ничего подходящего не нашлось."
 
-    lines = [head] + scan_errors.summarize(errors, items=attempted)
+    lines = [head]
+    if report.note:
+        lines.append(report.note)
+    lines += scan_errors.summarize(errors, items=attempted)
     return "\n".join(lines)
+
+
+SCAN_REPORT_EVERY_SECONDS = 60 * 60
+_last_scan_report: dict[int, float] = {}
+_last_stop_notice: dict[int, float] = {}
+
+
+async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
+    """
+    Раз за запуск: отвечает ли новый маркет — один стакан и одна порция лотов.
+    Итог только в лог: без него сломанный источник виден лишь после скана.
+    """
+    name = "AK-47 | Redline (Field-Tested)"
+    try:
+        book = await fetch_order_book(name)
+        log.info("проверка маркета: стакан есть, от $%.2f", book.sell[0][0] / 100)
+        lots = await fetch_all_listings(name, max_listings=1)
+        log.info("проверка маркета: лотов %d, с наклейками %d, от $%.2f, пример: %s, износ %s, флоат %s",
+                 len(lots), sum(1 for l in lots if l.stickers), lots[0].price,
+                 lots[0].stickers, lots[0].sticker_wear, decode_inspect_link(lots[0].inspect_link))
+    except Exception as e:  # noqa: BLE001 — проверка справочная
+        log.warning("проверка маркета: %s: %s", type(e).__name__, scan_errors.scrub(str(e)))
 
 
 async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
@@ -2973,7 +3082,13 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
             )
             return
         report = await _run_watchlist_scan(context.bot, chat_id)
-        if report is not None:
+        # Прогоны теперь идут каждые несколько минут, поэтому пустые итоги шлём не
+        # чаще раза в час; находки приходят сразу своими сообщениями.
+        if report is not None and (
+            report.found_any
+            or time.monotonic() - _last_scan_report.get(chat_id, float("-inf")) >= SCAN_REPORT_EVERY_SECONDS
+        ):
+            _last_scan_report[chat_id] = time.monotonic()
             await context.bot.send_message(chat_id=chat_id, text=_format_scan_done(report))
     finally:
         # Планируем следующий прогон только теперь, ПОСЛЕ завершения текущего —
@@ -10115,6 +10230,8 @@ async def scanall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /scanall — сканировать весь вотчлист прямо сейчас, не дожидаясь расписания.
     /scanall профиль — то же самое плюс разбивка по фазам и счётчики запросов.
+    /scanall заново — забыть просмотренное и открыть лоты у всех предметов снова
+    (нужно, если изменились пороги: уже просмотренные лоты сами не перепроверяются).
 
     Замер идёт ВСЕГДА (это несколько счётчиков, они ничего не стоят), «профиль»
     только показывает его в чат. Так разбивка есть и у автосканов — в журнале,
@@ -10122,6 +10239,7 @@ async def scanall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     chat_id = update.effective_chat.id
     want_profile = bool(context.args) and context.args[0].lower() in _PROFILE_WORDS
+    restart = bool(context.args) and context.args[0].lower() == "заново"
     # ОДНО чтение на всю команду — и объявленное число, и план, и подсказка
     # про /hot берутся из него. См. storage.get_watchlist_bundle о том, почему
     # шесть независимых походов за одной записью давали три разных ответа.
@@ -10166,6 +10284,8 @@ async def scanall(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if restart:
+        market_watch.state(chat_id).items.clear()
     log.info(
         "scanall: chat_id=%s начинаю скан %s предмет(ов)%s",
         chat_id, len(items), " (с профилем)" if want_profile else "",
@@ -10173,13 +10293,13 @@ async def scanall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Про профиль говорим СРАЗУ. Он приходит только после прогона, а прогон
     # идёт минуты — без этой строки нельзя отличить «флаг не распознан» от
     # «ещё не досчитал», и выглядит это как будто профиль не работает.
-    # Ручной прогон идёт по ВСЕМУ списку, в отличие от автоскана с ротацией —
-    # говорим об этом прямо, иначе разница в числах между /scanall и /hot
-    # выглядит как ошибка.
-    minutes = len(items) * MANUAL_REQUEST_INTERVAL / 60
-    note = f"Начинаю скан {len(items)} предмет(ов) — весь список, ≈{minutes:.0f} мин."
-    if bundle["hot_items"]:
-        note += "\n(Автопрогон берёт только часть — см. /hot. Здесь всё.)"
+    note = (
+        f"Начинаю скан {len(items)} предмет(ов): сначала цены у всех, потом лоты там, "
+        "где появилось новое."
+    )
+    unfinished = sum(1 for name in items if not market_watch.state(chat_id).is_done(name))
+    if unfinished:
+        note += f"\nПервый глубокий проход: осталось {unfinished}, он займёт несколько прогонов."
     if want_profile:
         note += "\n📊 Профиль пришлю в конце, вместе с «Готово»."
     await update.message.reply_text(note)
@@ -12448,12 +12568,8 @@ COMMANDS: tuple[Command, ...] = (
         "/hot -2 — убрать второй, /hot очистить — очистить\n"
         "/hot файл — прислать список файлом\n"
         "/scan — прогнать приоритетные прямо сейчас\n"
-        "/hot остальные 60 — сколько НЕприоритетных брать за цикл "
-        "(/hot остальные все — выключить ротацию)\n"
-        "Время цикла равно (предметы × пауза), поэтому добавить предметы "
-        "«сверх» нельзя: приоритет перераспределяет запросы, а не добавляет "
-        "их. Приоритетные идут каждый цикл, остальные — по кругу и потому "
-        "реже. Предмет должен быть в /watch или /float — /hot только меняет "
+        "Цены проверяются у всех предметов каждый прогон, приоритетные "
+        "первыми открываются, когда новых лотов слишком много. Предмет должен быть в /watch или /float — /hot только меняет "
         "порядок внутри них.",
     ),
     Command(
@@ -12920,6 +13036,7 @@ async def _on_startup(app: Application):
     for job in app.job_queue.get_jobs_by_name(HISTORY_JOB_NAME):
         job.schedule_removal()
     app.job_queue.run_once(price_history_job, when=90, name=HISTORY_JOB_NAME)
+    app.job_queue.run_once(market_check_job, when=20, name="market_check")
 
     # Сторож вебхука (см. webhook_watch_job). На long-polling он ничего не
     # делает: _tg_webhook_path там пустой.
