@@ -1163,7 +1163,7 @@ async def fetch_all_listings(
                     direct_noted = True
                     # Лоты только что шли — это лимит на число запросов, он
                     # отпускает за минуты. Не шли — ждём дольше и по нарастающей.
-                    base = steam_pace.WINDOW_SECONDS if steam_pace.note_refused() else None
+                    base = steam_pace.note_refused()
                     await note_steam_429(scope="listings", headers=dict(resp.headers), base=base)
                 next_route = STEAM_POOL.next() if attempts_left > 0 else None
                 if next_route:

@@ -2555,6 +2555,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
         return None if dollars is None else round(steam_fx.from_usd(dollars * slack, currency))
 
     found: list = []
+    stale: list = []  # (когда смотрели, задание) — перечитать, если останется лимит
     errors: list = []
     checked = 0
     queue = list(reversed(plan))
@@ -2576,13 +2577,17 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
             watch.set_currency(book.currency)
             ladder = book.sell[:market_watch.DEPTH_LOTS]
             was_done, touched = watch.is_done(name), watch.is_touched(name)
-            starts = watch.plan(name, ladder, bound(settings.min_price, book.currency, 0.98),
-                                bound(settings.max_price, book.currency, 1.02))
+            low = bound(settings.min_price, book.currency, 0.98)
+            high = bound(settings.max_price, book.currency, 1.02)
+            starts = watch.plan(name, ladder, low, high)
             if starts:
                 part = starts if was_done else starts[:1]
                 found.append((0 if was_done else 2 if touched else 1, name not in hot_names,
                               (name, check_stickers, check_floats, ladder, part, book.currency,
                                len(part) == len(starts))))
+            elif (again := watch.refresh(name, ladder, low, high)) is not None:
+                stale.append((again[0], (name, check_stickers, check_floats, ladder,
+                                         [again[1]], book.currency, True)))
 
     await asyncio.gather(*(worker() for _ in range(4)))
     if blocked and not found:
@@ -2599,12 +2604,17 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
             continue
         jobs.append(job)
         pages += len(job[4])
-    result = _BookPass(jobs, checked, len(found) - len(jobs), errors, time.perf_counter() - started)
+    waiting = len(found) - len(jobs)
+    refresh = [] if waiting else [
+        job for _, job in sorted(stale, key=lambda e: e[0])[:max(0, limit - pages)]]
+    jobs += refresh
+    pages += len(refresh)
+    result = _BookPass(jobs, checked, waiting, errors, time.perf_counter() - started)
     log.info(
         "watchlist: стаканы — прочитано %d из %d за %.0f с (ошибок %d%s), новое у %d, "
-        "открываю %d порций у %d предметов, ждут следующего прогона %d (бюджет лотов %d за окно)",
+        "открываю %d порций у %d предметов, ждут следующего прогона %d (бюджет лотов %d за заход), перечитываю давно смотренных %d",
         checked, len(plan), result.seconds, len(errors), ", прервано 429" if blocked else "",
-        len(found), pages, len(jobs), result.waiting, steam_pace.budget(),
+        len(found), pages, len(jobs), result.waiting, steam_pace.budget(), len(refresh),
     )
     return result
 
@@ -3327,7 +3337,8 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
         # у Steam освободится лимит.
         soon = blocking_cooldown() / 60
         if report is not None and report.waiting:
-            soon = max(soon, steam_pace.WINDOW_SECONDS / 60)
+            # Обход цен занимает ещё две минуты, вместе выходит нужный отдых.
+            soon = max(soon, steam_pace.REST_SECONDS / 60 - 2)
         _schedule_watchlist_job(context.job_queue, chat_id, min(interval, soon + 0.5) if soon else interval)
 
 

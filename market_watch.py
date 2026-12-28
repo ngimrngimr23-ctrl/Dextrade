@@ -47,6 +47,7 @@ TAIL_MIN_LOTS = 10
 # отвечает кодом 10 (проверено 2026-12-28), поэтому начало порции округляем вниз.
 DEFAULT_PAGE_LOTS = 20
 MISS_LIMIT = 3
+REFRESH_SECONDS = 12 * 3600  # чаще просмотренное без причины не перечитываем
 
 Ladder = list[tuple[int, int]]  # [(цена в сотых долях валюты стакана, сколько лотов)], от дешёвых
 
@@ -75,7 +76,7 @@ class WatchState:
             self.items = {
                 name: {"seen": {int(p): int(n) for p, n in rec["seen"].items()},
                        "miss": {int(p): int(n) for p, n in rec.get("miss", {}).items()},
-                       "done": bool(rec.get("done"))}
+                       "done": bool(rec.get("done")), "at": float(rec.get("at") or 0)}
                 for name, rec in raw["items"].items()
             }
         except FileNotFoundError:
@@ -97,7 +98,7 @@ class WatchState:
             log.warning("market_watch: состояние не записано: %s", e)
 
     def _rec(self, name: str) -> dict:
-        return self.items.setdefault(name, {"seen": {}, "miss": {}, "done": False})
+        return self.items.setdefault(name, {"seen": {}, "miss": {}, "done": False, "at": 0.0})
 
     def is_done(self, name: str) -> bool:
         """Первый проход по предмету закончен."""
@@ -160,6 +161,22 @@ class WatchState:
                     starts.append(position)
         return starts
 
+    def refresh(self, name: str, ladder: Ladder, low: int | None = None,
+                high: int | None = None) -> tuple[float, int] | None:
+        """
+        (когда открывали в последний раз, с какого номера открыть снова) или None,
+        если рано. Стакан не видит подмену: один лот продали, другой выставили по
+        той же цене. Меняются и цены наклеек. Поэтому самую дешёвую порцию
+        просмотренного перечитываем, когда остаётся лимит.
+        """
+        rec = self.items.get(name)
+        if not rec or not rec["done"] or time.time() - rec["at"] < REFRESH_SECONDS:
+            return None
+        for price, rank, _ in _tiers(ladder):
+            if (low is None or price >= low) and (high is None or price <= high):
+                return rec["at"], rank - rank % self.page_lots
+        return None
+
     def mark(self, name: str, ladder: Ladder, returned: dict[int, int]) -> None:
         """Порция пришла. returned — сколько лотов по каждой цене дали порции этого прогона."""
         seen = self._rec(name)["seen"]
@@ -177,6 +194,8 @@ class WatchState:
         whole=False — открыли не все порции плана, первый проход ещё не закончен.
         """
         rec = self._rec(name)
+        if returned:
+            rec["at"] = time.time()
         misses = rec["miss"]
         for price, rank, target in _tiers(ladder):
             if not any(s < rank + target and rank < s + self.page_lots for s in starts):
