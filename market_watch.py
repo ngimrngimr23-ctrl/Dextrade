@@ -43,6 +43,8 @@ PAGES_PER_RUN = max(1, envcfg.env_int("WATCH_PAGES_PER_RUN", 300))
 # Лоты, доехавшие до DEPTH_LOTS снизу (дешёвые над ними раскупили), не новые —
 # просто раньше были глубже. Ради одного-двух порцию не открываем, копим.
 TAIL_MIN_LOTS = 10
+# Steam отдаёт лоты только ровными порциями: start=0, 20, 40… С другим start он
+# отвечает кодом 10 (проверено 2026-12-28), поэтому начало порции округляем вниз.
 DEFAULT_PAGE_LOTS = 20
 MISS_LIMIT = 3
 
@@ -69,7 +71,6 @@ class WatchState:
         self.currency = 0
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            self.page_lots = int(raw.get("page_lots") or DEFAULT_PAGE_LOTS)
             self.currency = int(raw.get("currency") or 0)
             self.items = {
                 name: {"seen": {int(p): int(n) for p, n in rec["seen"].items()},
@@ -108,7 +109,9 @@ class WatchState:
         return bool(rec.get("done") or rec.get("seen"))
 
     def note_page_size(self, lots: int) -> None:
-        if lots > 0:
+        # Круглые числа: одна случайно короткая порция не должна сбить ровный шаг.
+        if lots > 0 and lots % 10 == 0 and lots != self.page_lots:
+            log.warning("market_watch: порция стала %d лотов вместо %d", lots, self.page_lots)
             self.page_lots = lots
 
     def set_currency(self, currency: int) -> None:
@@ -151,13 +154,10 @@ class WatchState:
             return []
 
         starts: list[int] = []
-        covered = -1
-        for first, count in fresh:
-            position = max(first, covered + 1)
-            while position < first + count:
-                starts.append(position)
-                covered = position + self.page_lots - 1
-                position = covered + 1
+        for first, count in sorted(fresh):
+            for position in range(first - first % self.page_lots, first + count, self.page_lots):
+                if not starts or position > starts[-1]:
+                    starts.append(position)
         return starts
 
     def mark(self, name: str, ladder: Ladder, returned: dict[int, int]) -> None:
