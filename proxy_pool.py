@@ -149,6 +149,8 @@ class ProxyPool:
         self._sidelined_by: dict[str, str] = {}
         # Отказы подряд по каждому адресу — см. mark_refused/mark_ok.
         self._refusals: dict[str, int] = {}
+        # Отказавшие и с тех пор ни разу не сработавшие; срок отлёжки их не прощает.
+        self._unproven: set[str] = set()
         # Итог последней явной проверки (/proxycheck): (рабочих, всего, когда).
         #
         # Нужен ради одного вопроса, который задали прямым текстом: «какие 86
@@ -309,6 +311,7 @@ class ProxyPool:
         """
         if not proxy:
             return False
+        self._unproven.add(proxy)
         count = self._refusals.get(proxy, 0) + 1
         self._refusals[proxy] = count
         if count >= self.REFUSALS_BEFORE_DEAD:
@@ -455,6 +458,7 @@ class ProxyPool:
         if not proxy:
             return
         self._refusals.pop(proxy, None)
+        self._unproven.discard(proxy)
         self.dead.pop(proxy, None)
         self._dead_until.pop(proxy, None)
         self._gateway_strikes.clear()
@@ -571,7 +575,7 @@ class ProxyPool:
 
     def trusted(self) -> list[str]:
         """Свободные адреса, которым прокси-сервис не отказал в последний раз."""
-        return [p for p in self.available() if not self._refusals.get(p)]
+        return [p for p in self.available() if p not in self._unproven]
 
     def all_exhausted(self) -> bool:
         return self.enabled() and not self.available()

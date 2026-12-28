@@ -1,11 +1,13 @@
 """
 Сколько порций лотов просить у Steam с адреса сервера.
 
-2026-12-28 с одного адреса прошло около 70 запросов подряд, дальше Steam начал
-отвечать 429. Точного лимита он не называет, поэтому подбираем: бюджет на
-скользящее окно, который растёт, пока отказов нет, и падает ниже того числа, на
-котором отказ случился. После отказа Steam снова отвечал через 3–5 минут, за 14
-минут прошло 216 запросов, поэтому окно короткое. Прокси сюда не входят.
+Лимита Steam не называет, поэтому подбираем: бюджет на скользящий час, который
+растёт, пока отказов нет, и падает ниже числа, на котором отказ случился.
+
+Опора — журнал самого сервера за 2026-12-28: отказ пришёл, когда за час набралось
+около 200 запросов, и через 31 минуту ещё держался. Замеры из облака Claude тут не
+годятся: оно выходит с разных адресов, и лимит там кажется мягче. Прокси сюда не
+входят — у них свои адреса.
 """
 
 from __future__ import annotations
@@ -22,14 +24,14 @@ import envcfg
 log = logging.getLogger("steam_bot.pace")
 
 PATH = Path(__file__).parent / "steam_pace_local.json"
-WINDOW_SECONDS = 10 * 60
-# Заход: сколько-то запросов, потом столько тишины — и счёт начинается заново.
-REST_SECONDS = 5 * 60
-REFUSED_PAUSE_SECONDS = 6 * 60
-CEILING_SECONDS = 6 * 3600  # сколько помним число, на котором Steam отказал
-BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 40))
-BUDGET_MIN = 10
-BUDGET_MAX = 300
+WINDOW_SECONDS = 60 * 60
+RUNS_PER_WINDOW = 3          # бюджет часа делим на столько заходов
+RUN_GAP_SECONDS = 15 * 60    # пауза между заходами, пока есть недосмотренное
+REFUSED_PAUSE_SECONDS = 45 * 60
+CEILING_SECONDS = 24 * 3600  # сколько помним число, на котором Steam отказал
+BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 100))
+BUDGET_MIN = 15
+BUDGET_MAX = 600
 
 _sent: list[float] = []   # когда ушли запросы текущего окна
 _budget = BUDGET_START
@@ -44,6 +46,10 @@ def load() -> bool:
     _loaded = True
     try:
         raw = json.loads(PATH.read_text(encoding="utf-8"))
+        if raw.get("window") != WINDOW_SECONDS:
+            # Прежний счёт шёл за 10 минут: числа не сравнить, известен только отказ на ~200.
+            _ceiling = (200, time.time())
+            return True
         _budget = min(BUDGET_MAX, max(BUDGET_MIN, int(raw["budget"])))
         _raised_at = float(raw["raised_at"])
         _sent[:] = [float(t) for t in raw["sent"]]
@@ -62,7 +68,7 @@ def save() -> None:
         return  # тесты и разовые запуски без бота файл не заводят
     tmp = PATH.with_suffix(".tmp")
     try:
-        tmp.write_text(json.dumps({"budget": _budget, "raised_at": _raised_at, "sent": _sent, "ceiling": _ceiling}), encoding="utf-8")
+        tmp.write_text(json.dumps({"window": WINDOW_SECONDS, "budget": _budget, "raised_at": _raised_at, "sent": _sent, "ceiling": _ceiling}), encoding="utf-8")
         os.replace(tmp, PATH)
     except OSError as e:
         log.warning("темп лотов: состояние не записано: %s", e)
@@ -71,8 +77,6 @@ def save() -> None:
 def _used() -> int:
     edge = time.time() - WINDOW_SECONDS
     _sent[:] = [t for t in _sent if t > edge]
-    if _sent and time.time() - _sent[-1] >= REST_SECONDS:
-        _sent.clear()
     return len(_sent)
 
 
@@ -81,8 +85,13 @@ def budget() -> int:
 
 
 def left() -> int:
-    """Сколько запросов ещё можно отправить в этом окне."""
+    """Сколько запросов ещё можно отправить за этот час."""
     return max(0, _budget - _used())
+
+
+def run_limit() -> int:
+    """Сколько запросов отдать одному заходу."""
+    return min(left(), math.ceil(_budget / RUNS_PER_WINDOW))
 
 
 def _cap() -> int:
@@ -95,28 +104,27 @@ def _cap() -> int:
 def note_ok() -> None:
     """Steam ответил на прямой запрос. Окно выбрано целиком без отказа — бюджет растёт."""
     global _budget, _raised_at
-    _used()  # прошлый заход уже мог закончиться
     _sent.append(time.time())
-    if _used() >= _budget and time.time() - _raised_at >= REST_SECONDS and _budget < _cap():
-        _budget = min(_cap(), math.ceil(_budget * 1.2))
+    # 0.9: заходы не делят час ровно, последний может не дойти до края.
+    if _used() >= _budget * 0.9 and time.time() - _raised_at >= WINDOW_SECONDS and _budget < _cap():
+        _budget = min(_cap(), round(_budget * 1.1))
         _raised_at = time.time()
-        log.info("темп лотов: заход прошёл без отказа, бюджет теперь %d за заход", _budget)
+        log.info("темп лотов: час прошёл без отказа, бюджет теперь %d в час", _budget)
     save()
 
 
-def note_refused() -> float | None:
+def note_refused(first: bool) -> float | None:
     """
-    Steam ответил 429. Возвращает, сколько секунд молчать; None — лоты и до этого
-    не шли, решает общая нарастающая пауза.
+    Steam ответил 429. first — до этого лоты шли; повторный отказ о лимите ничего
+    не говорит. Возвращает, сколько секунд молчать; None — решает общая
+    нарастающая пауза.
     """
     global _budget, _raised_at, _ceiling
     used = _used()
-    if used:
+    if used and first:
         _budget = max(BUDGET_MIN, min(_budget, int(used * 0.7)))
         _raised_at = time.time()
         _ceiling = (used, time.time())
-    log.warning("темп лотов: отказ после %d запросов в окне, бюджет теперь %d", used, _budget)
+    log.warning("темп лотов: отказ после %d запросов за час, бюджет теперь %d в час", used, _budget)
     save()
-    if used:
-        return REFUSED_PAUSE_SECONDS
-    return WINDOW_SECONDS if time.time() - _ceiling[1] < 3 * WINDOW_SECONDS else None
+    return REFUSED_PAUSE_SECONDS if used and first else None

@@ -2607,7 +2607,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     # Пока лоты берём с адреса сервера — не больше подобранного бюджета.
     limit = market_watch.PAGES_PER_RUN
     if steam_client.steam_cooldown_remaining("listings") <= 0:
-        limit = min(limit, steam_pace.left())
+        limit = min(limit, steam_pace.run_limit())
     jobs, pages = [], 0
     for _, _, job in found:
         if pages + len(job[4]) > limit:
@@ -2623,7 +2623,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     result = _BookPass(jobs, checked, waiting, errors, time.perf_counter() - started, left_pages)
     log.info(
         "watchlist: стаканы — прочитано %d из %d за %.0f с (ошибок %d%s), новое у %d, "
-        "открываю %d порций у %d предметов, ждут следующего прогона %d (бюджет лотов %d за заход), перечитываю давно смотренных %d",
+        "открываю %d порций у %d предметов, ждут следующего прогона %d (бюджет лотов %d в час), перечитываю давно смотренных %d",
         checked, len(plan), result.seconds, len(errors), ", прервано 429" if blocked else "",
         len(found), pages, len(jobs), result.waiting, steam_pace.budget(), len(refresh),
     )
@@ -2746,6 +2746,24 @@ async def _run_watchlist_scan_body(
         watch = market_watch.state(chat_id)
         if mode == SCAN_ALL:
             watch.forget_except(name for name, _, _ in plan)
+        if steam_client.listings_doubtful() and blocking_cooldown() <= 0:
+            # После отказа сначала один пробный запрос лотов: Steam ещё закрыт —
+            # не тратим на него и 685 запросов цен.
+            try:
+                await fetch_all_listings(plan[0][0], 1)
+                log.info("watchlist: Steam снова отдаёт лоты")
+            except SteamRateLimited as e:
+                log.warning("watchlist: Steam ещё не отдаёт лоты: %s", e)
+                wait = blocking_cooldown() / 60
+                last = _last_stop_notice.get(chat_id, float("-inf"))
+                if mode != SCAN_CYCLE or time.monotonic() - last >= STOP_NOTICE_EVERY_SECONDS:
+                    _last_stop_notice[chat_id] = time.monotonic()
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=f"⏸ Steam ещё не отдаёт лоты. Попробую сам через {wait:.0f} мин.")
+                return None
+            except Exception as e:  # noqa: BLE001 — пробный запрос ничего не решает
+                log.info("watchlist: пробный запрос лотов: %s", type(e).__name__)
         try:
             books = await _read_books(chat_id, plan, hot_names, settings)
         except SteamRateLimited as e:
@@ -3045,7 +3063,7 @@ async def _run_watchlist_scan_body(
             # пароль от прокси так уже уехал в переписку.
             # Автоскан упирается в ту же стену каждые несколько минут — пишем раз в час.
             last = _last_stop_notice.get(chat_id, float("-inf"))
-            if mode != SCAN_CYCLE or time.monotonic() - last >= SCAN_REPORT_EVERY_SECONDS:
+            if mode != SCAN_CYCLE or time.monotonic() - last >= STOP_NOTICE_EVERY_SECONDS:
                 _last_stop_notice[chat_id] = time.monotonic()
                 wait = blocking_cooldown() / 60
                 text = (
@@ -3068,10 +3086,8 @@ async def _run_watchlist_scan_body(
 
 
 def _eta(pages: int) -> str:
-    """Сколько займут столько порций: заход (порции и обход цен) плюс отдых между заходами."""
-    per_run = max(1, min(market_watch.PAGES_PER_RUN, steam_pace.budget()))
-    runs = math.ceil(pages / per_run)
-    minutes = pages * MIN_REQUEST_INTERVAL / 60 + runs * (steam_pace.REST_SECONDS / 60 + 0.5)
+    """Сколько займут столько порций при нынешнем бюджете."""
+    minutes = pages / steam_pace.budget() * 60
     if minutes < 55:
         return f"≈{max(10, round(minutes / 10) * 10)} мин"
     return f"≈{minutes / 60:.1f}".replace(".0", "").replace(".", ",") + " ч"
@@ -3149,6 +3165,7 @@ def _format_scan_done(report: "WatchlistScanReport") -> str:
 SCAN_REPORT_EVERY_SECONDS = 60 * 60
 _last_scan_report: dict[int, float] = {}
 _last_stop_notice: dict[int, float] = {}
+STOP_NOTICE_EVERY_SECONDS = 3 * 60 * 60
 
 
 OWNER_PATH = Path(__file__).parent / "owner_local.json"
@@ -3376,8 +3393,7 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
         # у Steam освободится лимит.
         soon = blocking_cooldown() / 60
         if report is not None and report.waiting:
-            # Обход цен занимает ещё две минуты, вместе выходит нужный отдых.
-            soon = max(soon, steam_pace.REST_SECONDS / 60 - 2)
+            soon = max(soon, steam_pace.RUN_GAP_SECONDS / 60)
         _schedule_watchlist_job(context.job_queue, chat_id, min(interval, soon + 0.5) if soon else interval)
 
 

@@ -544,6 +544,11 @@ async def note_steam_ok(scope: str = "listings") -> None:
         await _persist_cooldown(scope)
 
 
+def listings_doubtful() -> bool:
+    """Последний прямой запрос лотов закончился отказом, успешного после него не было."""
+    return _cooldown_state("listings")["consecutive_429"] > 0
+
+
 def blocking_cooldown(scope: str = "listings") -> float:
     """
     Сколько ещё ждать, если ждать действительно нужно. 0 — можно работать.
@@ -1163,7 +1168,7 @@ async def fetch_all_listings(
                     direct_noted = True
                     # Лоты только что шли — это лимит на число запросов, он
                     # отпускает за минуты. Не шли — ждём дольше и по нарастающей.
-                    base = steam_pace.note_refused()
+                    base = steam_pace.note_refused(first=not listings_doubtful())
                     await note_steam_429(scope="listings", headers=dict(resp.headers), base=base)
                 next_route = STEAM_POOL.next() if attempts_left > 0 else None
                 if next_route:
