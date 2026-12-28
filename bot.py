@@ -3078,8 +3078,9 @@ _last_stop_notice: dict[int, float] = {}
 
 async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
     """
-    Раз за запуск: отвечает ли новый маркет — один стакан и одна порция лотов.
-    Итог только в лог: без него сломанный источник виден лишь после скана.
+    Раз за запуск: отдаёт ли Steam стакан и в какой валюте. Итог только в лог.
+    Лоты здесь не запрашиваем: их лимит жёсткий, и запрос при каждом перезапуске
+    продлевал бы блокировку.
     """
     name = "AK-47 | Redline (Field-Tested)"
     try:
@@ -3087,10 +3088,6 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
         log.info("проверка маркета: стакан есть, от $%.2f (%s %.2f)",
                  steam_fx.to_usd(book.sell[0][0], book.currency),
                  steam_fx.CODES.get(book.currency, book.currency), book.sell[0][0] / 100)
-        lots = await fetch_all_listings(name, max_listings=1)
-        log.info("проверка маркета: лотов %d, с наклейками %d, от $%.2f, пример: %s, износ %s, флоат %s",
-                 len(lots), sum(1 for l in lots if l.stickers), lots[0].price,
-                 lots[0].stickers, lots[0].sticker_wear, decode_inspect_link(lots[0].inspect_link))
     except Exception as e:  # noqa: BLE001 — проверка справочная
         log.warning("проверка маркета: %s: %s", type(e).__name__, scan_errors.scrub(str(e)))
 
