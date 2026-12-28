@@ -2525,6 +2525,7 @@ class WatchlistScanReport(NamedTuple):
     retries: dict = None
     lock_wait: float = 0.0
     note: str = ""
+    waiting: int = 0  # сколько предметов ждёт следующего прогона из-за лимита
 
 
 class _BookPass(NamedTuple):
@@ -3039,6 +3040,7 @@ async def _run_watchlist_scan_body(
             # Прямой адрес плюс пул: столько исходящих полос было доступно, и
             # именно между ними делится пауза троттлинга.
             lanes=used_lanes, retries=run_retries, lock_wait=lock_wait, note=note,
+            waiting=unfinished or books.waiting,
         )
     finally:
         _watchlist_running.discard(chat_id)
@@ -3294,6 +3296,7 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
     chat_id = context.job.data["chat_id"]
+    report = None
     try:
         if await get_watch_paused(chat_id):
             log.info("watchlist: chat_id=%s на паузе (/watchpause), пропускаю прогон", chat_id)
@@ -3320,7 +3323,12 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
         # сколько бы времени ни занял список. Перечитываем интервал из
         # хранилища на случай, если его поменяли командой, пока шёл этот прогон.
         interval = await _get_watch_interval(chat_id)
-        _schedule_watchlist_job(context.job_queue, chat_id, interval)
+        # Есть недосмотренное — не ждём полный интервал, а продолжаем, как только
+        # у Steam освободится лимит.
+        soon = blocking_cooldown() / 60
+        if report is not None and report.waiting:
+            soon = max(soon, steam_pace.WINDOW_SECONDS / 60)
+        _schedule_watchlist_job(context.job_queue, chat_id, min(interval, soon + 0.5) if soon else interval)
 
 
 # ---------------------------------------------------------------------------
@@ -13174,7 +13182,8 @@ async def _restore_one_chat(app: Application, chat_id: int) -> list[str]:
         if bundle["paused"]:
             log.info("watchlist: chat_id=%s на паузе, джобу не восстанавливаю", chat_id)
         else:
-            _schedule_watchlist_job(jq, chat_id, watch_interval)
+            # Скоро после старта: лишнего не спросим, бюджет лотов помнит и перезапуски.
+            _schedule_watchlist_job(jq, chat_id, watch_interval, delay_seconds=90)
             kinds.append("автоскан")
     if arb["min_discount"] is not None:
         _schedule_arb_job(jq, chat_id, _arb_interval(arb))

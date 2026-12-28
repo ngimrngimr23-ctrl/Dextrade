@@ -412,7 +412,7 @@ async def reset_cooldown(scope: str) -> float:
 
 async def note_steam_429(
     scope: str = "listings", headers: dict | None = None, *, escalate: bool = True,
-    via_proxy: bool = False,
+    via_proxy: bool = False, base: float | None = None,
 ) -> float:
     """
     Зафиксировать 429 в указанной области. Возвращает длину кулдауна для неё.
@@ -479,7 +479,8 @@ async def note_steam_429(
     # когда бан у Steam точно есть. В логе 20:47:12 это выглядело как «вернул
     # 429 (0-й подряд)» и пауза 15 минут вместо тридцати.
     steps = max(1, state["consecutive_429"])
-    seconds = min(COOLDOWN_AFTER_429_SECONDS * (2 ** (steps - 1)), COOLDOWN_MAX_SECONDS)
+    base = base or COOLDOWN_AFTER_429_SECONDS
+    seconds = min(base * (2 ** (steps - 1)), COOLDOWN_MAX_SECONDS)
     log.warning(
         "Steam (%s) вернул 429 (%s-й подряд%s) — кулдаун на %.0f мин для этой области",
         scope, steps,
@@ -497,11 +498,11 @@ async def note_steam_429(
     if via_proxy:
         log.info("Steam (%s): 429 был через прокси — остальные области не придерживаю", scope)
     else:
-        await _apply_collateral_cooldown(scope)
+        await _apply_collateral_cooldown(scope, base)
     return seconds
 
 
-async def _apply_collateral_cooldown(banned_scope: str) -> None:
+async def _apply_collateral_cooldown(banned_scope: str, seconds: float) -> None:
     """
     Придержать остальные области после 429 — бан у Steam по IP, а не по эндпоинту.
     Счётчик 429 подряд им НЕ трогаем: он отражает "сколько раз эта область
@@ -519,7 +520,7 @@ async def _apply_collateral_cooldown(banned_scope: str) -> None:
         )
         return
 
-    until = time.time() + COOLDOWN_AFTER_429_SECONDS
+    until = time.time() + seconds
     for other in KNOWN_SCOPES:
         if other == banned_scope:
             continue
@@ -530,7 +531,7 @@ async def _apply_collateral_cooldown(banned_scope: str) -> None:
         log.warning(
             "Steam: область %s придержана на %.0f мин заодно с %s — бан у Steam по IP, "
             "а не по эндпоинту",
-            other, COOLDOWN_AFTER_429_SECONDS / 60, banned_scope,
+            other, seconds / 60, banned_scope,
         )
         await _persist_cooldown(other)
 
@@ -1160,8 +1161,10 @@ async def fetch_all_listings(
                     # уходим на прокси. Без неё следующий предмет снова
                     # начинал с прямого, ловил 429 и продлевал бан.
                     direct_noted = True
-                    steam_pace.note_refused()
-                    await note_steam_429(scope="listings", headers=dict(resp.headers))
+                    # Лоты только что шли — это лимит на число запросов, он
+                    # отпускает за минуты. Не шли — ждём дольше и по нарастающей.
+                    base = steam_pace.WINDOW_SECONDS if steam_pace.note_refused() else None
+                    await note_steam_429(scope="listings", headers=dict(resp.headers), base=base)
                 next_route = STEAM_POOL.next() if attempts_left > 0 else None
                 if next_route:
                     attempts_left -= 1
