@@ -13193,9 +13193,20 @@ def _start_health_server():
     "сервис не отвечает".
     """
     port = envcfg.env_int("PORT", 8080)
-    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log.info("health-check сервер слушает порт %d", port)
+    # Порт нужен только вебхуку и Render. На VPS (long-polling) в него никто не
+    # стучится, и занятый порт — не повод не запускаться: 2026-12-26 порт
+    # заняла другая программа на сервере, и бот двое суток падал на этой
+    # строке, 33 тысячи перезапусков подряд.
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    except OSError as e:
+        if WEBHOOK_BASE_URL or os.environ.get("RENDER"):
+            raise
+        log.warning("health-check: порт %d недоступен (%s) — работаю без него, "
+                    "на long-polling он не нужен", port, e)
+    else:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log.info("health-check сервер слушает порт %d", port)
     log.info("версия кода: %s", deployed_version())
     log.info("история продаж Steam: %s", steam_history.routes_description())
 
