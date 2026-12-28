@@ -729,6 +729,13 @@ async def throttle_steam_request(
         lock.release()
 
 
+def set_login(login_secure: str, session_id: str) -> None:
+    """Подставить куку входа на ходу (steam_login.py: вход по QR и продление)."""
+    global STEAM_LOGIN_SECURE, STEAM_SESSION_ID
+    STEAM_LOGIN_SECURE = login_secure
+    STEAM_SESSION_ID = session_id
+
+
 def login_expires_at() -> float | None:
     """До какого момента действует STEAM_LOGIN_SECURE; None — куки нет или срок не прочитан."""
     try:
@@ -767,7 +774,7 @@ def steam_cookie_header() -> str:
     сессии без логина). Шлём её всегда, безусловно.
     """
     parts = ["bMarketOptOut=1"]
-    if STEAM_LOGIN_SECURE:
+    if login_active():
         parts.append(f"steamLoginSecure={STEAM_LOGIN_SECURE}")
     if STEAM_SESSION_ID:
         parts.append(f"sessionid={STEAM_SESSION_ID}")

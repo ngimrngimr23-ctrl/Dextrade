@@ -17,6 +17,10 @@ bot_orders_local.json
 steam_snapshot_local.json
 market_watch_local_*
 
+# Вход в Steam и chat_id владельца — только на сервере
+steam_login_local.*
+owner_local.json
+
 # Кэши, которые бот скачивает/собирает сам при работе
 sticker_catalog_cache.json
 csgotrader_prices_cache.json

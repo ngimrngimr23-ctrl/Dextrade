@@ -369,7 +369,7 @@ def parse_price_history(payload, fetched_at: float | None = None) -> ItemPage | 
 
 def logged_in() -> bool:
     """Ходим ли за страницей с куки аккаунта (см. докстринг модуля)."""
-    return bool(steam_client.STEAM_LOGIN_SECURE)
+    return steam_client.login_active()
 
 
 # Первую удачную страницу и чужую валюту пишем в лог один раз за процесс:

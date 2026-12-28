@@ -60,12 +60,13 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote
 
 import aiohttp
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import Conflict, RetryAfter, TimedOut
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram.error import Conflict, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -84,7 +85,6 @@ from steam_client import (
     fetch_order_book,
     login_status as steam_login_status,
     login_active as steam_login_active,
-    STEAM_LOGIN_SECURE,
     traffic_totals as steam_traffic_totals,
     market_hash_name_from_url,
     render_url,
@@ -119,7 +119,9 @@ from pricing import (
 )
 import analyzer
 import market_watch
+import steam_client
 import steam_fx
+import steam_login
 from analyzer import (
     find_offers, find_float_offers, find_arbitrage_offers,
     Offer, STREAK_THRESHOLD, STEAM_FEE_MULTIPLIER,
@@ -3037,7 +3039,7 @@ def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, traffic: 
         lines.append(f"Первый глубокий проход: осталось {unfinished} предмет(ов), продолжу в следующем прогоне.")
     elif books.waiting:
         lines.append(f"На {books.waiting} предмет(ов) не хватило лимита, посмотрю в следующем прогоне.")
-    if STEAM_LOGIN_SECURE and not steam_login_active():
+    if steam_client.STEAM_LOGIN_SECURE and not steam_login_active():
         lines.append(f"⚠️ {steam_login_status()[0].upper()}{steam_login_status()[1:]}.")
     if traffic["proxy"]:
         lines.append(f"Трафик прокси ≈{traffic['proxy'] / 1024 / 1024:.1f} МБ.")
@@ -3079,6 +3081,173 @@ def _format_scan_done(report: "WatchlistScanReport") -> str:
 SCAN_REPORT_EVERY_SECONDS = 60 * 60
 _last_scan_report: dict[int, float] = {}
 _last_stop_notice: dict[int, float] = {}
+
+
+OWNER_PATH = Path(__file__).parent / "owner_local.json"
+
+
+async def _resolve_owner() -> None:
+    """
+    Если ALLOWED_CHAT_IDS не задан, владелец — единственный чат с вотчлистом.
+    Запоминаем его в файле на сервере, чтобы чужой вотчлист потом ничего не менял.
+    """
+    global ALLOWED_CHAT_IDS
+    if ALLOWED_CHAT_IDS:
+        return
+    try:
+        ALLOWED_CHAT_IDS = frozenset({int(json.loads(OWNER_PATH.read_text(encoding="utf-8"))["chat_id"])})
+        return
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.error("доступ: файл владельца не прочитан: %s", type(e).__name__)
+    try:
+        owners = [c for c in await all_watchlist_chat_ids(strict=True) if await get_watchlist(c)]
+    except Exception:  # noqa: BLE001 — хранилище недоступно, попробуем на следующем старте
+        log.exception("доступ: не смог определить владельца")
+        return
+    if len(owners) != 1:
+        log.error("доступ: чатов с вотчлистом %d — владельца сам не выбираю", len(owners))
+        return
+    ALLOWED_CHAT_IDS = frozenset(owners)
+    try:
+        OWNER_PATH.write_text(json.dumps({"chat_id": owners[0]}), encoding="utf-8")
+    except OSError as e:
+        log.error("доступ: владельца не записал: %s", type(e).__name__)
+
+
+_steam_login_task: asyncio.Task | None = None
+_steam_renew_warned = False
+
+
+def _steam_login_text(seen: bool = False) -> str:
+    if seen:
+        return "Код открыт. Подтверди вход в приложении Steam."
+    return (
+        "Вход в Steam. Нажми кнопку — откроется приложение Steam, там подтверди вход. "
+        "Не открылось — отсканируй этот код с другого экрана: приложение Steam → Steam Guard → сканер.\n\n"
+        "Страна входа будет страной сервера бота, это нормально. Код действует около 5 минут."
+    )
+
+
+async def _steam_login_flow(bot, chat_id: int) -> None:
+    async def say(text: str) -> None:
+        await bot.send_message(chat_id=chat_id, text=text)
+
+    def keyboard(url: str) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("Открыть в Steam", url=url)]])
+
+    message = None
+    try:
+        qr = await steam_login.begin()
+        png = steam_login.qr_png(qr.url)
+        if png:
+            message = await bot.send_photo(
+                chat_id=chat_id, photo=png, caption=_steam_login_text(), reply_markup=keyboard(qr.url))
+        else:
+            message = await bot.send_message(
+                chat_id=chat_id, text=_steam_login_text(), reply_markup=keyboard(qr.url))
+        shown, seen = qr.url, False
+        deadline = time.monotonic() + steam_login.WAIT_SECONDS
+        done = False
+        while time.monotonic() < deadline:
+            await asyncio.sleep(qr.interval)
+            try:
+                done = await steam_login.poll(qr)
+            except steam_login.LoginUnavailable as e:
+                log.info("вход в Steam: %s, повторяю", e)
+                continue
+            if done:
+                break
+            if qr.url != shown or qr.seen != seen:
+                shown, seen = qr.url, qr.seen
+                try:
+                    if png:
+                        await message.edit_media(
+                            InputMediaPhoto(steam_login.qr_png(qr.url), caption=_steam_login_text(seen)),
+                            reply_markup=keyboard(qr.url))
+                    else:
+                        await message.edit_text(_steam_login_text(seen), reply_markup=keyboard(qr.url))
+                except TelegramError as e:
+                    log.warning("вход в Steam: не обновил код в чате: %s", type(e).__name__)
+        if not done:
+            await say("Время вышло, вход не подтверждён. Попробуй ещё раз: /steamlogin")
+            return
+        log.info("вход в Steam выполнен: %s", steam_login_status())
+        try:
+            ok = await steam_login.accepted()
+        except (steam_login.LoginUnavailable, steam_login.LoginError) as e:
+            log.warning("вход в Steam: проверка не прошла: %s", e)
+            ok = None
+        log.info("вход в Steam: Steam видит вход: %s", ok)
+        if ok is False:
+            await say("Steam подтвердил вход, но куку не принял. Напиши Claude — посмотрит логи.")
+        else:
+            await say(f"✅ Вошёл в Steam как {steam_login.account_name() or 'аккаунт'}. "
+                      "Продлевать вход буду сам. Теперь запусти /scanall.")
+    except steam_login.LoginError as e:
+        log.warning("вход в Steam не удался: %s", e)
+        await say(f"❌ Steam не дал войти ({e}): вход отклонён или код истёк. Ещё раз: /steamlogin")
+    except steam_login.LoginUnavailable as e:
+        log.warning("вход в Steam не удался: %s", e)
+        await say(f"❌ Steam сейчас не отвечает ({e}). Попробуй позже: /steamlogin")
+    except Exception as e:  # noqa: BLE001 — без трейсбека: в нём могут оказаться токены
+        log.error("вход в Steam сломался: %s", type(e).__name__)
+        await say("❌ Вход сломался на стороне бота. Напиши Claude — посмотрит логи.")
+    finally:
+        if message is not None:
+            try:
+                await message.delete()
+            except TelegramError as e:
+                log.debug("вход в Steam: код не удалён: %s", type(e).__name__)
+
+
+async def steamlogin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global _steam_login_task, _steam_renew_warned
+    if not ALLOWED_CHAT_IDS or update.effective_chat.type != "private":
+        await update.message.reply_text(
+            "Вход в Steam доступен только владельцу в личном чате, а владелец ещё не определён. Напиши Claude.")
+        return
+    arg = (context.args[0].lower() if context.args else "")
+    running = _steam_login_task is not None and not _steam_login_task.done()
+    if arg in ("выйти", "выход", "off", "выкл"):
+        if running:
+            _steam_login_task.cancel()
+        steam_login.forget()
+        log.info("вход в Steam удалён командой")
+        await update.message.reply_text(
+            "Вход удалён с сервера. Чтобы закрыть его и у Steam: приложение Steam → Steam Guard → "
+            "Авторизованные устройства → убрать «Dextrade bot».")
+        return
+    if running:
+        await update.message.reply_text("Вход уже идёт — подтверди его по кнопке выше.")
+        return
+    if steam_login.saved() and steam_login_active() and arg not in ("заново", "новый"):
+        await update.message.reply_text(
+            f"Уже вошёл в Steam как {steam_login.account_name() or 'аккаунт'}: {steam_login_status()}, "
+            "продлеваю сам.\n/steamlogin заново — войти другим аккаунтом\n/steamlogin выйти — удалить вход")
+        return
+    _steam_renew_warned = False
+    # Отдельной задачей: ожидание до 5 минут не должно держать остановку бота.
+    _steam_login_task = asyncio.create_task(_steam_login_flow(context.bot, update.effective_chat.id))
+
+
+async def steam_renew_job(context: ContextTypes.DEFAULT_TYPE):
+    """Продлевает куку входа; отказ Steam сообщает владельцу один раз."""
+    global _steam_renew_warned
+    try:
+        if await steam_login.renew_if_needed():
+            _steam_renew_warned = False
+            log.info("вход в Steam продлён: %s", steam_login_status())
+    except steam_login.LoginUnavailable as e:
+        log.warning("вход в Steam не продлён, повторю: %s", e)
+    except steam_login.LoginError as e:
+        log.error("вход в Steam не продлён, Steam отказал: %s", e)
+        if not _steam_renew_warned:
+            _steam_renew_warned = True
+            for chat_id in ALLOWED_CHAT_IDS:
+                await context.bot.send_message(
+                    chat_id=chat_id, text="⚠️ Steam больше не продлевает вход. Войди заново: /steamlogin заново")
 
 
 async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
@@ -12756,6 +12925,14 @@ COMMANDS: tuple[Command, ...] = (
     ),
     # --- Служебное ---------------------------------------------------------
     Command(
+        "steamlogin", steamlogin, "Служебное",
+        "Войти в Steam",
+        "/steamlogin — войти в Steam через приложение на телефоне, пароль не нужен. "
+        "Вход хранится только на сервере и продлевается сам.\n"
+        "/steamlogin заново — войти другим аккаунтом\n"
+        "/steamlogin выйти — удалить вход с сервера",
+    ),
+    Command(
         "proxyadd", proxyadd, "Служебное",
         "Добавить прокси прямо из чата",
         "/proxyadd <адреса> — добавить прокси без передеплоя. Сколько угодно "
@@ -13008,6 +13185,10 @@ async def _restore_one_chat(app: Application, chat_id: int) -> list[str]:
 
 async def _on_startup(app: Application):
     await app.bot.set_my_commands(BOT_COMMANDS)
+    await _resolve_owner()
+    if steam_login.load():
+        log.info("вход в Steam поднят: %s", steam_login_status())
+    app.job_queue.run_repeating(steam_renew_job, interval=30 * 60, first=10, name="steam_renew")
     if ALLOWED_CHAT_IDS:
         log.info("доступ: бот отвечает только чатам %s", sorted(ALLOWED_CHAT_IDS))
     else:
