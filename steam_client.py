@@ -41,6 +41,7 @@ Cookie на steamcommunity.com (код воркера не в этом репо�
 """
 
 import asyncio
+import base64
 import contextvars
 import heapq
 import json
@@ -728,6 +729,34 @@ async def throttle_steam_request(
         lock.release()
 
 
+def login_expires_at() -> float | None:
+    """До какого момента действует STEAM_LOGIN_SECURE; None — куки нет или срок не прочитан."""
+    try:
+        token = urllib.parse.unquote(STEAM_LOGIN_SECURE).split("||", 1)[1]
+        body = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["exp"])
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
+
+
+def login_active() -> bool:
+    """Кука входа задана и не просрочена (нечитаемый срок считаем годным)."""
+    if not STEAM_LOGIN_SECURE:
+        return False
+    expires = login_expires_at()
+    return expires is None or expires > time.time()
+
+
+def login_status() -> str:
+    if not STEAM_LOGIN_SECURE:
+        return "куки аккаунта Steam нет"
+    expires = login_expires_at()
+    if expires is None:
+        return "кука аккаунта Steam задана, но срок в ней не читается — проверь, что она скопирована целиком"
+    left = (expires - time.time()) / 3600
+    return f"кука аккаунта Steam действует ещё {left:.0f} ч" if left > 0 else "кука аккаунта Steam просрочена, её пора обновить"
+
+
 def steam_cookie_header() -> str:
     """
     Собирает Cookie-заголовок для запросов к Steam.
@@ -931,8 +960,11 @@ async def fetch_all_listings(
     more = True
     while more and (max_listings is None or start - start_at < max_listings):
         final_url, params = _build_request(listings_api_url(market_hash_name, start))
-        # Куки аккаунта этому запросу не нужны, и через прокси им ходить нельзя.
+        # Куки аккаунта — только с прямого адреса: один логин, гуляющий по адресам
+        # прокси, выглядит как кража сессии.
         headers = _MARKET_HEADERS
+        if route is None and login_active():
+            headers = {**headers, "Cookie": steam_cookie_header()}
 
         await throttle_steam_request(scope="listings", lane=route or "", interval=request_interval)
 
@@ -1218,7 +1250,7 @@ async def fetch_all_listings(
         log.info(
             "лоты: %s с %d-го — %d шт., дальше %s, ≈%.0f КБ, %s",
             market_hash_name, start, rows, "есть" if more else "нет", size / 1024,
-            "через прокси" if route else "напрямую",
+            "через прокси" if route else "напрямую, с кукой" if login_active() else "напрямую",
         )
         fresh = [l for l in page if l.listing_id not in seen_ids]
         seen_ids.update(l.listing_id for l in page)

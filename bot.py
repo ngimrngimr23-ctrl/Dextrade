@@ -82,6 +82,9 @@ from steam_client import (
     MIN_REQUEST_INTERVAL,
     fetch_all_listings,
     fetch_order_book,
+    login_status as steam_login_status,
+    login_active as steam_login_active,
+    STEAM_LOGIN_SECURE,
     traffic_totals as steam_traffic_totals,
     market_hash_name_from_url,
     render_url,
@@ -3034,6 +3037,8 @@ def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, traffic: 
         lines.append(f"Первый глубокий проход: осталось {unfinished} предмет(ов), продолжу в следующем прогоне.")
     elif books.waiting:
         lines.append(f"На {books.waiting} предмет(ов) не хватило лимита, посмотрю в следующем прогоне.")
+    if STEAM_LOGIN_SECURE and not steam_login_active():
+        lines.append(f"⚠️ {steam_login_status()[0].upper()}{steam_login_status()[1:]}.")
     if traffic["proxy"]:
         lines.append(f"Трафик прокси ≈{traffic['proxy'] / 1024 / 1024:.1f} МБ.")
     return "\n".join(lines)
@@ -3083,6 +3088,7 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
     продлевал бы блокировку.
     """
     name = "AK-47 | Redline (Field-Tested)"
+    log.info("проверка маркета: %s", steam_login_status())
     try:
         book = await fetch_order_book(name)
         log.info("проверка маркета: стакан есть, от $%.2f (%s %.2f)",
