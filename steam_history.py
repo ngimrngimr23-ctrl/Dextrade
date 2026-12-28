@@ -68,6 +68,7 @@ import aiohttp
 import envcfg
 from http_session import get_session
 import steam_client
+import steam_pace
 from steam_client import (
     _UA,
     _UA_HINTS,
@@ -591,12 +592,9 @@ async def _ask_price_history(market_hash_name: str, scope: str, worker: str | No
     else:
         url, lane = PRICE_HISTORY_URL, ""
         headers = {
-            "User-Agent": _UA,
+            "User-Agent": steam_client.MARKET_UA,
             "Accept": "application/json",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Referer": "https://steamcommunity.com/market/",
             "x-valve-request-type": "queryAction",
-            **_UA_HINTS,
         }
     await throttle_steam_request(scope=scope, lane=lane)
     try:
@@ -619,6 +617,8 @@ async def _ask_price_history(market_hash_name: str, scope: str, worker: str | No
                          "" if resp.headers.get("X-Proxy-Upstream") or not worker
                          else " от самого воркера")
                 return None
+            if not worker:
+                steam_pace.note_ok()  # лимит общий с лотами
             payload = await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
         log.info("история продаж (ручка нового рынка, %s): %s — не получилось (%s)",

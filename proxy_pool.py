@@ -569,6 +569,10 @@ class ProxyPool:
         self._revive_expired()
         return [p for p in self.proxies if p not in self.dead and self.cooldown_remaining(p) <= 0]
 
+    def trusted(self) -> list[str]:
+        """Свободные адреса, которым прокси-сервис не отказал в последний раз."""
+        return [p for p in self.available() if not self._refusals.get(p)]
+
     def all_exhausted(self) -> bool:
         return self.enabled() and not self.available()
 

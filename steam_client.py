@@ -60,6 +60,7 @@ import aiohttp
 
 import cs_inspect
 import steam_fx
+import steam_pace
 from http_session import get_session
 from proxy_pool import ProxyPool, mask as mask_proxy
 # Текст исключений отсюда уходит прямо в Telegram, а в него попадает адрес
@@ -558,7 +559,7 @@ def blocking_cooldown(scope: str = "listings") -> float:
     remaining = steam_cooldown_remaining(scope)
     if remaining <= 0:
         return 0.0
-    if STEAM_POOL.available():
+    if STEAM_POOL.trusted():
         return 0.0
     return remaining
 
@@ -838,7 +839,13 @@ def _market_query_url(path: str, method: str, args: list) -> str:
 
 
 # Так страница помечает свои запросы данных; без пометки отвечает так же.
-_MARKET_HEADERS = {"x-valve-request-type": "queryAction", "Accept": "application/json"}
+# User-Agent — настоящая подпись нашей библиотеки, не «Mozilla/5.0»: на неё и на
+# подпись браузера ручка лотов и истории сразу отвечает 429, хотя с того же адреса
+# тот же запрос с подписью aiohttp проходит (проверено по кругу 2026-12-28).
+MARKET_UA = aiohttp.http.SERVER_SOFTWARE
+_MARKET_HEADERS = {
+    "User-Agent": MARKET_UA, "x-valve-request-type": "queryAction", "Accept": "application/json",
+}
 
 
 def _build_request(steam_url: str) -> tuple[str, dict | None]:
@@ -1153,6 +1160,7 @@ async def fetch_all_listings(
                     # уходим на прокси. Без неё следующий предмет снова
                     # начинал с прямого, ловил 429 и продлевал бан.
                     direct_noted = True
+                    steam_pace.note_refused()
                     await note_steam_429(scope="listings", headers=dict(resp.headers))
                 next_route = STEAM_POOL.next() if attempts_left > 0 else None
                 if next_route:
@@ -1215,6 +1223,7 @@ async def fetch_all_listings(
                 # Счётчик 429 — про ПРЯМОЙ адрес: успех через прокси о нём
                 # ничего не говорит, а ошибка сервера — тем более не успех.
                 if route is None:
+                    steam_pace.note_ok()
                     await note_steam_ok()
                 STEAM_POOL.mark_ok(route)
             resp.raise_for_status()

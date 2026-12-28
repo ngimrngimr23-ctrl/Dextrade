@@ -48,7 +48,8 @@ async def _prewarm_once():
     # scope="pricing" — пре-варминг ходит только за ценой стикеров
     # (priceoverview/market-search), у этой области свой кулдаун, отдельный
     # от листингов/вотчлиста (см. steam_client.py).
-    cooldown = steam_cooldown_remaining(scope="pricing")
+    # Пока Steam не отдаёт лоты, с адреса сервера не трогаем его и ради цен.
+    cooldown = max(steam_cooldown_remaining(scope="pricing"), steam_cooldown_remaining(scope="listings"))
     if cooldown > 0:
         # Steam всё ещё на кулдауне после 429 — раньше пре-варминг всё равно
         # лез за Steam-фолбэком по каждому непокрытому csgotrader.app ключу,

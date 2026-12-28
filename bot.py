@@ -122,6 +122,7 @@ import market_watch
 import steam_client
 import steam_fx
 import steam_login
+import steam_pace
 from analyzer import (
     find_offers, find_float_offers, find_arbitrage_offers,
     Offer, STREAK_THRESHOLD, STEAM_FEE_MULTIPLIER,
@@ -2582,19 +2583,22 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
         raise blocked[0]
 
     found.sort(key=lambda entry: entry[:2])
+    # Пока лоты берём с адреса сервера — не больше подобранного бюджета.
+    limit = market_watch.PAGES_PER_RUN
+    if steam_client.steam_cooldown_remaining("listings") <= 0:
+        limit = min(limit, steam_pace.left())
     jobs, pages = [], 0
     for _, _, job in found:
-        # Первый берём всегда: иначе предмет дороже лимита ждал бы вечно.
-        if jobs and pages + len(job[4]) > market_watch.PAGES_PER_RUN:
-            break
+        if pages + len(job[4]) > limit:
+            continue
         jobs.append(job)
         pages += len(job[4])
     result = _BookPass(jobs, checked, len(found) - len(jobs), errors, time.perf_counter() - started)
     log.info(
         "watchlist: стаканы — прочитано %d из %d за %.0f с (ошибок %d%s), новое у %d, "
-        "открываю %d порций у %d предметов, ждут следующего прогона %d",
+        "открываю %d порций у %d предметов, ждут следующего прогона %d (бюджет лотов %d за окно)",
         checked, len(plan), result.seconds, len(errors), ", прервано 429" if blocked else "",
-        len(found), pages, len(jobs), result.waiting,
+        len(found), pages, len(jobs), result.waiting, steam_pace.budget(),
     )
     return result
 
@@ -2804,7 +2808,7 @@ async def _run_watchlist_scan_body(
         # которого Steam отдал не JSON или сломалось имя, провалится и во
         # второй раз — это не заминка, а поломка, и повторять её значит жечь
         # запросы впустую.
-        if not rate_limit_hit and stats.errors and STEAM_POOL.available():
+        if not rate_limit_hit and stats.errors and blocking_cooldown() <= 0:
             by_name = {entry[0]: entry for entry in books.jobs}
             retryable = [
                 (name, exc) for name, exc in stats.errors
@@ -3014,10 +3018,13 @@ async def _run_watchlist_scan_body(
             last = _last_stop_notice.get(chat_id, float("-inf"))
             if mode != SCAN_CYCLE or time.monotonic() - last >= SCAN_REPORT_EVERY_SECONDS:
                 _last_stop_notice[chat_id] = time.monotonic()
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=scan_errors.scrub(f"⏸ Автоскан остановлен на «{market_hash_name}»: {e}"),
+                wait = blocking_cooldown() / 60
+                text = (
+                    f"⏸ Steam пока не отдаёт лоты: успел открыть {stats.items} предмет(ов). "
+                    f"Продолжу сам через {wait:.0f} мин, запускать ничего не нужно."
+                    if wait > 0 else f"⏸ Скан остановлен на «{market_hash_name}»: {e}"
                 )
+                await bot.send_message(chat_id=chat_id, text=scan_errors.scrub(text))
         return WatchlistScanReport(
             found_any=found_any, items=stats.items, profile=stats, wall=elapsed,
             workers=workers, throttle=throttle_wait,
@@ -3252,9 +3259,7 @@ async def steam_renew_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
     """
-    Раз за запуск: отдаёт ли Steam стакан и в какой валюте. Итог только в лог.
-    Лоты здесь не запрашиваем: их лимит жёсткий, и запрос при каждом перезапуске
-    продлевал бы блокировку.
+    Раз за запуск: отдаёт ли Steam стакан и лоты. Итог только в лог.
     """
     name = "AK-47 | Redline (Field-Tested)"
     log.info("проверка маркета: %s", steam_login_status())
@@ -3265,6 +3270,16 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
                  steam_fx.CODES.get(book.currency, book.currency), book.sell[0][0] / 100)
     except Exception as e:  # noqa: BLE001 — проверка справочная
         log.warning("проверка маркета: %s: %s", type(e).__name__, scan_errors.scrub(str(e)))
+    # Одну порцию лотов — только если в этом окне их ещё не просили и паузы нет:
+    # частые перезапуски не должны тратить лимит.
+    if steam_pace.left() < steam_pace.budget() or steam_client.steam_cooldown_remaining("listings") > 0:
+        return
+    try:
+        lots = await fetch_all_listings(name, 1)
+        log.info("проверка маркета: лоты есть — %d, с наклейками %d",
+                 len(lots), sum(1 for l in lots if l.stickers))
+    except Exception as e:  # noqa: BLE001
+        log.warning("проверка маркета, лоты: %s: %s", type(e).__name__, scan_errors.scrub(str(e)))
 
 
 async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
@@ -13201,6 +13216,12 @@ async def _on_startup(app: Application):
     # Без этого бот "забывал" бы про ещё не снятый бан на каждом рестарте
     # процесса и тут же пробовал снова, продлевая реальный бан.
     await load_persisted_cooldown()
+    if not steam_pace.load():
+        # Первый запуск с новой подписью запросов: паузы были за отказы прежней.
+        for scope in STEAM_SCOPES:
+            await steam_reset_cooldown(scope)
+        steam_pace.save()
+        log.info("темп лотов: старые паузы Steam сняты, бюджет %d", steam_pace.budget())
     await csfloat_client.load_persisted_cooldown()
     await price_ruler.load()
     # Прокси, добавленные через /proxyadd, живут в хранилище — без этого они
