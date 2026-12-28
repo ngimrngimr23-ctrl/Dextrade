@@ -1,54 +1,49 @@
 """Разовая проверка запросов нового маркета Steam: ответы — в лог. Временный модуль."""
+import asyncio
 import json
 import logging
-import time
+from urllib.parse import quote
 
 from http_session import get_session
 
 log = logging.getLogger("steam_bot.market_probe")
 ITEM = "AK-47 | Redline (Field-Tested)"
 STICKER = {"accessory_CSGO_Tool_Sticker": ["Sticker | Fnatic | Katowice 2014"]}
+PAGE = "https://steamcommunity.com/market/listings/730/" + quote(ITEM)
+S = {"accessory_CSGO_Tool_Sticker": "Sticker | Fnatic | Katowice 2014"}
+ACT = "https://steamcommunity.com/market/actions"
+Q = {"q": "QueryListingsForItem", "qp": json.dumps([{"appid": 730, "strItemName": ITEM, "start": 20}])}
+ALL = {"q": "SearchDescriptions", "qp": json.dumps([{"appid": 730, "start": 0, "accessoryFilters": STICKER}])}
 PROBES = [
-    ("base", "actions", "QueryListingsForItem", [{"appid": 730, "strItemName": ITEM, "start": 0}], 9000),
-    ("count100", "actions", "QueryListingsForItem", [{"appid": 730, "strItemName": ITEM, "start": 0, "count": 100}], 300),
-    ("start20", "actions", "QueryListingsForItem", [{"appid": 730, "strItemName": ITEM, "start": 20}], 300),
-    ("item+sticker", "actions", "QueryListingsForItem",
-     [{"appid": 730, "strItemName": ITEM, "start": 0, "accessoryFilters": STICKER}], 300),
-    ("all+sticker", "actions", "SearchDescriptions",
-     [{"appid": 730, "start": 0, "accessoryFilters": STICKER}], 6000),
-    ("all+sticker100", "actions", "SearchDescriptions",
-     [{"appid": 730, "start": 0, "count": 100, "accessoryFilters": STICKER}], 300),
-    ("history", "actions", "QueryPriceHistory", [730, ITEM], 1500),
-    ("book", "orderbook", "Load", [730, ITEM], 300),
+    ("page-data", PAGE, None, "routeData", 0),
+    ("actions-start20", ACT, Q, "queryAction", 4500),
+    ("page-html", PAGE, None, None, 0),
+    ("page-data+sticker", PAGE, S, "routeData", 0),
+    ("search-all+sticker", "https://steamcommunity.com/market/search", {"appid": "730", **S}, "routeData", 0),
+    ("actions-all+sticker", ACT, ALL, "queryAction", 3000),
 ]
 
 
 async def run(_context=None) -> None:
-    import asyncio
-    for tag, path, method, args, show in PROBES:
-        began = time.monotonic()
+    for tag, url, params, kind, show in PROBES:
         try:
             async with get_session().get(
-                f"https://steamcommunity.com/market/{path}",
-                params={"q": method, "qp": json.dumps(args, separators=(",", ":"))},
-                headers={"x-valve-request-type": "queryAction"},
-                allow_redirects=False,
+                url, params=params, headers={"x-valve-request-type": kind} if kind else {},
             ) as r:
                 body = await r.text()
-                info = ""
-                try:
-                    data = json.loads(body).get("data")
-                    if isinstance(data, dict):
-                        info = ", ".join(
-                            f"{k}={len(v) if isinstance(v, (list, dict)) else v}" for k, v in data.items()
-                        )[:400]
-                except ValueError:
-                    pass
-                log.info("probe %s: HTTP %s %s, сжато %s, текст %d, %.1f с | %s", tag, r.status,
-                         r.headers.get("Content-Type"), r.headers.get("Content-Length"), len(body),
-                         time.monotonic() - began, info)
+                log.info("probe %s: HTTP %s %s тип=%s, сжато %s, текст %d, путь %s", tag, r.status,
+                         r.headers.get("Content-Type"), r.headers.get("x-valve-response-type"),
+                         r.content.total_bytes, len(body), str(r.url)[:200])
                 for i in range(0, min(len(body), show), 1500):
                     log.info("probe %s [%d]: %s", tag, i, body[i:min(i + 1500, show)])
+                # Кусок вокруг лотов и форма запроса — по ним пишется разбор.
+                for mark, before, after in (("market_item_search", 200, 700), ("listingid", 200, 4500),
+                                            ("market_search_descriptions", 200, 700), ("total_count", 100, 200)):
+                    at = body.find(mark)
+                    if at >= 0 and r.status == 200 and not show:
+                        cut = body[max(0, at - before):at + after]
+                        for i in range(0, len(cut), 1500):
+                            log.info("probe %s <%s %d> n=%d: %s", tag, mark, i, body.count(mark), cut[i:i + 1500])
         except Exception as e:  # noqa: BLE001
-            log.warning("probe %s: %s", tag, type(e).__name__)
-        await asyncio.sleep(5)
+            log.warning("probe %s: %s %s", tag, type(e).__name__, str(e)[:200])
+        await asyncio.sleep(4)
