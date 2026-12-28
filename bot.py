@@ -2375,6 +2375,7 @@ async def _watchlist_scan_item(
     ladder: market_watch.Ladder,
     starts: list[int],
     currency: int,
+    whole: bool = True,
 ) -> bool:
     """
     Возвращает True, если нашлись НОВЫЕ офферы (не присылавшиеся этому чату
@@ -2496,7 +2497,7 @@ async def _watchlist_scan_item(
     watch.mark(market_hash_name, ladder, returned)
     if stopped is not None:
         raise stopped
-    watch.finish(market_hash_name, ladder, starts, returned)
+    watch.finish(market_hash_name, ladder, starts, returned, whole)
 
     # Пусто — молчим: автоскан идёт постоянно, и сообщение «ничего не нашлось»
     # на каждый предмет превратило бы его в спам.
@@ -2529,7 +2530,7 @@ class WatchlistScanReport(NamedTuple):
 class _BookPass(NamedTuple):
     """Итог обхода стаканов: что открывать и что сказать об этом в отчёте."""
 
-    jobs: list          # (предмет, стикеры, флоат, стакан, с каких номеров открыть, валюта)
+    jobs: list          # (предмет, стикеры, флоат, стакан, с каких номеров открыть, валюта, все ли порции)
     checked: int        # у скольких предметов прочитан стакан
     waiting: int        # предметов, которым не хватило лимита порций на прогон
     errors: list        # (предмет, исключение)
@@ -2540,8 +2541,10 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     """
     Стаканы всех предметов плана -> порции лотов, которые стоит открыть.
 
-    Порядок при нехватке лимита: сначала предметы, где первый проход уже закончен
-    (у них непросмотренное — это новые лоты), потом приоритетные, потом остальные.
+    Порядок при нехватке лимита: сначала новые лоты там, где первый проход закончен;
+    потом по одной порции самых дешёвых у всех, кого ещё не смотрели; и только потом
+    вглубь, тоже по порции. Иначе лимит уходил на 10 предметов целиком, а остальные
+    сотни ждали сутки (2026-12-28).
     """
     started = time.perf_counter()
     watch = market_watch.state(chat_id)
@@ -2571,12 +2574,14 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
             checked += 1
             watch.set_currency(book.currency)
             ladder = book.sell[:market_watch.DEPTH_LOTS]
-            was_done = watch.is_done(name)
+            was_done, touched = watch.is_done(name), watch.is_touched(name)
             starts = watch.plan(name, ladder, bound(settings.min_price, book.currency, 0.98),
                                 bound(settings.max_price, book.currency, 1.02))
             if starts:
-                found.append((not was_done, name not in hot_names,
-                              (name, check_stickers, check_floats, ladder, starts, book.currency)))
+                part = starts if was_done else starts[:1]
+                found.append((0 if was_done else 2 if touched else 1, name not in hot_names,
+                              (name, check_stickers, check_floats, ladder, part, book.currency,
+                               len(part) == len(starts))))
 
     await asyncio.gather(*(worker() for _ in range(4)))
     if blocked and not found:
@@ -2754,7 +2759,8 @@ async def _run_watchlist_scan_body(
             nonlocal found_any
             while not rate_limit_hit:
                 try:
-                    market_hash_name, check_stickers, check_floats, ladder, starts, currency = queue.get_nowait()
+                    market_hash_name, check_stickers, check_floats, ladder, starts, currency, whole = (
+                        queue.get_nowait())
                 except asyncio.QueueEmpty:
                     return
                 try:
@@ -2763,7 +2769,7 @@ async def _run_watchlist_scan_body(
                         check_stickers=check_stickers, check_floats=check_floats,
                         request_interval=request_interval,
                         settings=settings, stats=stats,
-                        ladder=ladder, starts=starts, currency=currency,
+                        ladder=ladder, starts=starts, currency=currency, whole=whole,
                     )
                 except SteamRateLimited as e:
                     # Влетели в рейт-лимит Steam. Останавливаем весь прогон:
@@ -2842,7 +2848,8 @@ async def _run_watchlist_scan_body(
         watch.save()
         traffic = {k: v - traffic_before[k] for k, v in steam_traffic_totals().items()}
         unfinished = sum(1 for name, _, _ in plan if not watch.is_done(name))
-        note = _scan_note(books, len(plan), stats, unfinished, traffic)
+        untouched = sum(1 for name, _, _ in plan if not watch.is_touched(name))
+        note = _scan_note(books, len(plan), stats, unfinished, untouched, traffic)
         log.info("watchlist: %s", note.replace("\n", " | "))
 
         elapsed = time.perf_counter() - started
@@ -3037,13 +3044,16 @@ async def _run_watchlist_scan_body(
         _watchlist_running.discard(chat_id)
 
 
-def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, traffic: dict) -> str:
+def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, untouched: int, traffic: dict) -> str:
     lines = [
         f"Цены проверил у {books.checked} из {planned}, лоты открыл у {stats.items} "
         f"({stats.listings} лотов, с наклейками {stats.with_stickers})."
     ]
-    if unfinished:
-        lines.append(f"Первый глубокий проход: осталось {unfinished} предмет(ов), продолжу в следующем прогоне.")
+    if untouched:
+        lines.append(f"Самые дешёвые лоты посмотрел у {planned - untouched} из {planned} предметов, "
+                     "остальные — в следующих прогонах.")
+    elif unfinished:
+        lines.append(f"Самые дешёвые лоты посмотрел у всех. Первый глубокий проход: осталось {unfinished} предмет(ов), продолжу в следующем прогоне.")
     elif books.waiting:
         lines.append(f"На {books.waiting} предмет(ов) не хватило лимита, посмотрю в следующем прогоне.")
     if steam_client.STEAM_LOGIN_SECURE and not steam_login_active():

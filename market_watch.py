@@ -102,6 +102,11 @@ class WatchState:
         """Первый проход по предмету закончен."""
         return bool(self.items.get(name, {}).get("done"))
 
+    def is_touched(self, name: str) -> bool:
+        """Хоть одну порцию предмета уже смотрели."""
+        rec = self.items.get(name, {})
+        return bool(rec.get("done") or rec.get("seen"))
+
     def note_page_size(self, lots: int) -> None:
         if lots > 0:
             self.page_lots = lots
@@ -162,12 +167,14 @@ class WatchState:
             if price in returned:
                 seen[price] = min(target, max(seen.get(price, 0), returned[price]))
 
-    def finish(self, name: str, ladder: Ladder, starts: list[int], returned: dict[int, int]) -> None:
+    def finish(self, name: str, ladder: Ladder, starts: list[int], returned: dict[int, int],
+               whole: bool = True) -> None:
         """
         Все порции из plan() открыты. Стакан и список лотов у Steam обновляются не
         одновременно: лот, который в стакане уже есть, в порцию мог не попасть.
         Такую цену проверяем ещё раз в следующий прогон, но не больше MISS_LIMIT
         раз — иначе вечное расхождение открывало бы предмет каждый прогон.
+        whole=False — открыли не все порции плана, первый проход ещё не закончен.
         """
         rec = self._rec(name)
         misses = rec["miss"]
@@ -181,7 +188,7 @@ class WatchState:
             if misses[price] >= MISS_LIMIT:
                 del misses[price]
                 rec["seen"][price] = target
-        if returned:
+        if returned and whole:
             rec["done"] = True
 
     def forget_except(self, names) -> None:
