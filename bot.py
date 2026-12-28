@@ -918,9 +918,15 @@ def _format_offers_chunks(offers, sticker_prices, market_hash_name: str | None) 
             streak_tag = f" 🔥 стрик x{o.streak}" if o.streak >= STREAK_THRESHOLD else ""
             # флоат показываем справочно, если удалось раскодировать локально
             float_tag = f" | флоат {o.float_value:.5f}" if o.float_value is not None else ""
+            if o.overpay < 0.005:
+                extra = "самый дешёвый лот, доплаты за наклейки нет (наценка 0%)"
+            else:
+                extra = f"доплата за наклейки ${o.overpay:.2f} (наценка {o.markup_pct:.1f}%)"
+            bare = o.price - o.overpay
+            ratio = f" = {o.stickers_value / bare:.2f}× цены скина" if bare > 0 else ""
             block = (
-                f"${o.price:.2f} | переплата над голым скином ${o.overpay:.2f} | "
-                f"стикеры ≈${o.stickers_value:.2f} | наценка {o.markup_pct:.1f}%{streak_tag}{float_tag}\n"
+                f"${o.price:.2f} | {extra} | "
+                f"стикеры ≈${o.stickers_value:.2f}{ratio}{streak_tag}{float_tag}\n"
                 f"  <code>{stickers_html}</code>\n"
                 f"  цены: {prices_str}"
             )
