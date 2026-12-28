@@ -2754,13 +2754,12 @@ async def _run_watchlist_scan_body(
                 log.info("watchlist: Steam снова отдаёт лоты")
             except SteamRateLimited as e:
                 log.warning("watchlist: Steam ещё не отдаёт лоты: %s", e)
-                wait = blocking_cooldown() / 60
                 last = _last_stop_notice.get(chat_id, float("-inf"))
                 if mode != SCAN_CYCLE or time.monotonic() - last >= STOP_NOTICE_EVERY_SECONDS:
                     _last_stop_notice[chat_id] = time.monotonic()
                     await bot.send_message(
                         chat_id=chat_id,
-                        text=f"⏸ Steam ещё не отдаёт лоты. Попробую сам через {wait:.0f} мин.")
+                        text="⏸ Steam ещё не отдаёт лоты. Проверяю примерно раз в час и напишу, когда откроет.")
                 return None
             except Exception as e:  # noqa: BLE001 — пробный запрос ничего не решает
                 log.info("watchlist: пробный запрос лотов: %s", type(e).__name__)
@@ -3068,7 +3067,7 @@ async def _run_watchlist_scan_body(
                 wait = blocking_cooldown() / 60
                 text = (
                     f"⏸ Steam пока не отдаёт лоты: успел открыть {stats.items} предмет(ов). "
-                    f"Продолжу сам через {wait:.0f} мин, запускать ничего не нужно."
+                    "Проверяю примерно раз в час и сам продолжу, запускать ничего не нужно."
                     if wait > 0 else f"⏸ Скан остановлен на «{market_hash_name}»: {e}"
                 )
                 await bot.send_message(chat_id=chat_id, text=scan_errors.scrub(text))
@@ -3360,6 +3359,21 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
         log.warning("проверка маркета, лоты: %s: %s", type(e).__name__, scan_errors.scrub(str(e)))
 
 
+_PROBE_EVERY_SECONDS = 60 * 60
+_last_probe = float("-inf")
+_probe_with_login = False
+
+
+async def _probe_steam() -> bool:
+    """Раз в час во время паузы — один запрос лотов, по очереди без входа и со входом."""
+    global _last_probe, _probe_with_login
+    if time.monotonic() - _last_probe < _PROBE_EVERY_SECONDS:
+        return False
+    _last_probe = time.monotonic()
+    login, _probe_with_login = _probe_with_login and steam_login_active(), not _probe_with_login
+    return await steam_client.probe_listings("AK-47 | Redline (Field-Tested)", login)
+
+
 async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
     chat_id = context.job.data["chat_id"]
     report = None
@@ -3367,6 +3381,8 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
         if await get_watch_paused(chat_id):
             log.info("watchlist: chat_id=%s на паузе (/watchpause), пропускаю прогон", chat_id)
             return
+        if steam_client.steam_cooldown_remaining("listings") > 0 and await _probe_steam():
+            await context.bot.send_message(chat_id=chat_id, text="▶️ Steam снова отдаёт лоты, продолжаю скан.")
         cooldown = blocking_cooldown()
         if cooldown > 0:
             log.info(

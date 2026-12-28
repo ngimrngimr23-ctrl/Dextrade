@@ -917,6 +917,38 @@ _UA_HINTS = {
 }
 
 
+# Просить ли лоты со входом в аккаунт. Меняет probe_listings: со входом и без
+# него Steam может считать лимит отдельно.
+listings_login = True
+
+
+async def probe_listings(market_hash_name: str, login: bool) -> bool:
+    """
+    Один прямой запрос лотов во время паузы: отпустил ли Steam. Открылось — пауза
+    снимается, и дальше лоты просим тем же способом. Отказ паузу не удлиняет.
+    """
+    global listings_login
+    headers = {**_MARKET_HEADERS, "Cookie": steam_cookie_header()} if login else _MARKET_HEADERS
+    url, params = _build_request(listings_api_url(market_hash_name, 0))
+    await throttle_steam_request(scope="listings", lane="")
+    try:
+        async with get_session().get(
+            url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=20),
+        ) as resp:
+            status = resp.status
+            await resp.read()
+    except (aiohttp.ClientError, TimeoutError) as e:
+        log.info("проба лотов: %s", type(e).__name__)
+        return False
+    log.info("проба лотов %s: HTTP %d", "со входом" if login else "без входа", status)
+    if status != 200:
+        return False
+    listings_login = login
+    steam_pace.note_ok()
+    await reset_cooldown("listings")
+    return True
+
+
 async def fetch_all_listings(
     market_hash_name: str,
     max_listings: int | None = DEFAULT_MAX_LISTINGS,
@@ -983,7 +1015,7 @@ async def fetch_all_listings(
         # Куки аккаунта — только с прямого адреса: один логин, гуляющий по адресам
         # прокси, выглядит как кража сессии.
         headers = _MARKET_HEADERS
-        if route is None and login_active():
+        if route is None and listings_login and login_active():
             headers = {**headers, "Cookie": steam_cookie_header()}
 
         await throttle_steam_request(scope="listings", lane=route or "", interval=request_interval)
@@ -1274,7 +1306,8 @@ async def fetch_all_listings(
         log.info(
             "лоты: %s с %d-го — %d шт., дальше %s, ≈%.0f КБ, %s",
             market_hash_name, start, rows, "есть" if more else "нет", size / 1024,
-            "через прокси" if route else "напрямую, с кукой" if login_active() else "напрямую",
+            "через прокси" if route else
+            "напрямую, с кукой" if listings_login and login_active() else "напрямую",
         )
         fresh = [l for l in page if l.listing_id not in seen_ids]
         seen_ids.update(l.listing_id for l in page)
