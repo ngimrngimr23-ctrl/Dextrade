@@ -906,17 +906,19 @@ async def _lowest_price_from_listings(market_hash_name: str) -> SteamMarketPrice
     стакана намного мягче. Медианы и объёма продаж в нём нет, поэтому честное
     None, а не ноль: «не знаем» и «не продаётся» — разные вещи.
     """
+    import steam_fx
     from steam_client import fetch_order_book  # локально: steam_client импортирует pricing
 
     try:
         book = await fetch_order_book(market_hash_name)
+        lowest = round(steam_fx.to_usd(book.sell[0][0], book.currency), 2) if book.sell else None
     except Exception as e:  # noqa: BLE001
         log.info("цена из стакана: %s — не получилось (%s)", market_hash_name, e)
         return None
-    if not book.sell:
+    if lowest is None:
         return None
-    lowest = book.sell[0][0] / 100
-    log.info("цена из стакана: %s — $%.2f (priceoverview недоступен)", market_hash_name, lowest)
+    log.info("цена из стакана: %s — $%.2f%s (priceoverview недоступен)", market_hash_name, lowest,
+             "" if book.currency == steam_fx.USD else f", пересчёт из {steam_fx.CODES.get(book.currency)}")
     return SteamMarketPrice(lowest=lowest, median=None, volume=None)
 
 

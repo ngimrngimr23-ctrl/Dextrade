@@ -157,5 +157,5 @@ def summarize(
         others = sum(len(names) for _, names in groups[reason_limit:])
         lines.append(f"• …и ещё {len(groups) - reason_limit} причин(ы), {others} предмет(ов)")
 
-    lines.append("Подробности — в логах Render.")
+    lines.append("Подробности — в логах.")
     return lines

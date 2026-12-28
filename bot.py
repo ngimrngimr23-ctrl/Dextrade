@@ -116,6 +116,7 @@ from pricing import (
 )
 import analyzer
 import market_watch
+import steam_fx
 from analyzer import (
     find_offers, find_float_offers, find_arbitrage_offers,
     Offer, STREAK_THRESHOLD, STEAM_FEE_MULTIPLIER,
@@ -2367,6 +2368,7 @@ async def _watchlist_scan_item(
     stats: "_ScanStats | None" = None,
     ladder: market_watch.Ladder,
     starts: list[int],
+    currency: int,
 ) -> bool:
     """
     Возвращает True, если нашлись НОВЫЕ офферы (не присылавшиеся этому чату
@@ -2385,19 +2387,17 @@ async def _watchlist_scan_item(
     t0 = time.perf_counter()
     watch = market_watch.state(chat_id)
     listings: list = []
-    returned: dict[int, int] = {}
     ids: set[str] = set()
+    pages: list[tuple[int, list[int]]] = []  # (номер первого, цены как пришли)
 
     def on_page(page: list, more: bool, rows: int) -> None:
         if more:
             watch.note_page_size(rows)
+        pages.append((start, [l.native_cents for l in page]))
         for listing in page:
-            if listing.listing_id in ids:
-                continue
-            ids.add(listing.listing_id)
-            listings.append(listing)
-            cents = round(listing.price * 100)
-            returned[cents] = returned.get(cents, 0) + 1
+            if listing.listing_id not in ids:
+                ids.add(listing.listing_id)
+                listings.append(listing)
 
     stopped: SteamRateLimited | None = None
     try:
@@ -2406,7 +2406,7 @@ async def _watchlist_scan_item(
                 market_hash_name, max_listings=1, request_interval=request_interval,
                 start_at=start, on_page=on_page,
             )
-        if ladder and not returned:
+        if ladder and not listings:
             raise RuntimeError("Steam прислал пустой список лотов, хотя в стакане они есть")
     except SteamRateLimited as e:
         # Уже открытые порции не выбрасываем: досмотрим их и остановимся.
@@ -2429,11 +2429,32 @@ async def _watchlist_scan_item(
         stats.count("listings", len(listings))
         stats.count("with_stickers", sum(1 for l in listings if l.stickers))
 
+    # Стакан и порции могли прийти в разных валютах (разные адреса) — тогда курс
+    # между ними берём из самих ответов, он точнее биржевого.
+    returned: dict[int, int] = {}
+    by_currency: dict[int, list] = {}
+    for listing in listings:
+        by_currency.setdefault(listing.currency, []).append(listing.native_cents)
+    page_currency = max(by_currency, key=lambda cur: len(by_currency[cur]))
+    if set(by_currency) == {currency}:
+        for cents in by_currency[currency]:
+            returned[cents] = returned.get(cents, 0) + 1
+        floor_price = steam_fx.to_usd(ladder[0][0], currency)
+    elif len(by_currency) == 1:
+        rate = market_watch.rate_to_book(pages, ladder) or 1.0
+        returned = market_watch.match_tiers(by_currency[page_currency], ladder, rate)
+        floor_price = steam_fx.to_usd(1, page_currency) * ladder[0][0] * rate
+    else:
+        # Порции пришли из разных стран: сводим через доллары по биржевому курсу.
+        to_book = steam_fx.to_usd(1, currency) * 100
+        returned = market_watch.match_tiers([round(l.price * 100) for l in listings], ladder, to_book)
+        floor_price = steam_fx.to_usd(ladder[0][0], currency)
+
     offers, sticker_prices = await _compute_offers(
         chat_id, listings, min_value, max_markup,
         check_stickers=check_stickers, check_floats=check_floats,
         settings=settings, profile=stats,
-        floor_price=ladder[0][0] / 100 if ladder else None,
+        floor_price=floor_price,
     )
 
     new_offers: list = []
@@ -2502,7 +2523,7 @@ class WatchlistScanReport(NamedTuple):
 class _BookPass(NamedTuple):
     """Итог обхода стаканов: что открывать и что сказать об этом в отчёте."""
 
-    jobs: list          # (предмет, стикеры, флоат, стакан, с каких номеров открыть)
+    jobs: list          # (предмет, стикеры, флоат, стакан, с каких номеров открыть, валюта)
     checked: int        # у скольких предметов прочитан стакан
     waiting: int        # предметов, которым не хватило лимита порций на прогон
     errors: list        # (предмет, исключение)
@@ -2519,8 +2540,9 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     started = time.perf_counter()
     watch = market_watch.state(chat_id)
     # Те же границы цены, что проверит отбор (/setpricefilter).
-    low = math.floor(settings.min_price * 100) if settings.min_price is not None else None
-    high = math.ceil(settings.max_price * 100) if settings.max_price is not None else None
+    # Запас 2% — на расхождение биржевого курса с курсом Steam.
+    def bound(dollars: float | None, currency: int, slack: float) -> int | None:
+        return None if dollars is None else round(steam_fx.from_usd(dollars * slack, currency))
 
     found: list = []
     errors: list = []
@@ -2541,12 +2563,14 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
                 errors.append((name, e))
                 continue
             checked += 1
+            watch.set_currency(book.currency)
             ladder = book.sell[:market_watch.DEPTH_LOTS]
             was_done = watch.is_done(name)
-            starts = watch.plan(name, ladder, low, high)
+            starts = watch.plan(name, ladder, bound(settings.min_price, book.currency, 0.98),
+                                bound(settings.max_price, book.currency, 1.02))
             if starts:
                 found.append((not was_done, name not in hot_names,
-                              (name, check_stickers, check_floats, ladder, starts)))
+                              (name, check_stickers, check_floats, ladder, starts, book.currency)))
 
     await asyncio.gather(*(worker() for _ in range(4)))
     if blocked and not found:
@@ -2721,7 +2745,7 @@ async def _run_watchlist_scan_body(
             nonlocal found_any
             while not rate_limit_hit:
                 try:
-                    market_hash_name, check_stickers, check_floats, ladder, starts = queue.get_nowait()
+                    market_hash_name, check_stickers, check_floats, ladder, starts, currency = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
                 try:
@@ -2730,7 +2754,7 @@ async def _run_watchlist_scan_body(
                         check_stickers=check_stickers, check_floats=check_floats,
                         request_interval=request_interval,
                         settings=settings, stats=stats,
-                        ladder=ladder, starts=starts,
+                        ladder=ladder, starts=starts, currency=currency,
                     )
                 except SteamRateLimited as e:
                     # Влетели в рейт-лимит Steam. Останавливаем весь прогон:
@@ -3060,7 +3084,9 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
     name = "AK-47 | Redline (Field-Tested)"
     try:
         book = await fetch_order_book(name)
-        log.info("проверка маркета: стакан есть, от $%.2f", book.sell[0][0] / 100)
+        log.info("проверка маркета: стакан есть, от $%.2f (%s %.2f)",
+                 steam_fx.to_usd(book.sell[0][0], book.currency),
+                 steam_fx.CODES.get(book.currency, book.currency), book.sell[0][0] / 100)
         lots = await fetch_all_listings(name, max_listings=1)
         log.info("проверка маркета: лотов %d, с наклейками %d, от $%.2f, пример: %s, износ %s, флоат %s",
                  len(lots), sum(1 for l in lots if l.stickers), lots[0].price,

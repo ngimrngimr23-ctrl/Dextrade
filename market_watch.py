@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import statistics
 import time
 from pathlib import Path
 
@@ -45,7 +46,7 @@ TAIL_MIN_LOTS = 10
 DEFAULT_PAGE_LOTS = 20
 MISS_LIMIT = 3
 
-Ladder = list[tuple[int, int]]  # [(цена в центах, сколько лотов)], от дешёвых
+Ladder = list[tuple[int, int]]  # [(цена в сотых долях валюты стакана, сколько лотов)], от дешёвых
 
 
 def _tiers(ladder: Ladder):
@@ -65,9 +66,11 @@ class WatchState:
         self.path = path
         self.items: dict[str, dict] = {}
         self.page_lots = DEFAULT_PAGE_LOTS
+        self.currency = 0
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             self.page_lots = int(raw.get("page_lots") or DEFAULT_PAGE_LOTS)
+            self.currency = int(raw.get("currency") or 0)
             self.items = {
                 name: {"seen": {int(p): int(n) for p, n in rec["seen"].items()},
                        "miss": {int(p): int(n) for p, n in rec.get("miss", {}).items()},
@@ -85,7 +88,8 @@ class WatchState:
         tmp = self.path.with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps({
-                "saved_at": int(time.time()), "page_lots": self.page_lots, "items": self.items,
+                "saved_at": int(time.time()), "page_lots": self.page_lots,
+                "currency": self.currency, "items": self.items,
             }, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, self.path)
         except OSError as e:
@@ -101,6 +105,15 @@ class WatchState:
     def note_page_size(self, lots: int) -> None:
         if lots > 0:
             self.page_lots = lots
+
+    def set_currency(self, currency: int) -> None:
+        """Стаканы пришли в другой валюте (сменился адрес сервера) — прежние цены не сравнить."""
+        if self.currency != currency:
+            if self.items:
+                log.warning("market_watch: валюта стаканов сменилась (%s -> %s) — первый проход заново",
+                            self.currency, currency)
+            self.items.clear()
+            self.currency = currency
 
     def plan(self, name: str, ladder: Ladder, low: int | None = None,
              high: int | None = None) -> list[int]:
@@ -176,6 +189,37 @@ class WatchState:
         keep = set(names)
         for name in [n for n in self.items if n not in keep]:
             del self.items[name]
+
+
+def rate_to_book(pages: list[tuple[int, list[int]]], ladder: Ladder) -> float | None:
+    """
+    Во сколько раз цены порций отличаются от цен стакана, если валюты разные
+    (стакан читаем с адреса сервера, лоты — часто через прокси другой страны).
+
+    Лот номер N в списке — это лот номер N в стакане, поэтому курс берём у самого
+    Steam: медиана отношений по всем пришедшим лотам. Сдвиг на пару лотов от
+    свежих сделок медиану не портит.
+    """
+    line = [price for price, count in ladder for _ in range(min(count, DEPTH_LOTS))]
+    ratios = [cents / line[start + i]
+              for start, page in pages for i, cents in enumerate(page) if start + i < len(line)]
+    return statistics.median(ratios) if ratios else None
+
+
+def match_tiers(cents: list[int], ladder: Ladder, rate: float) -> dict[int, int]:
+    """Лоты в чужой валюте -> {цена стакана: сколько лотов}, с допуском на округление."""
+    result: dict[int, int] = {}
+    capacity = dict(ladder)
+    for value in sorted(cents):
+        target = value / rate
+        slack = 1.5 + 1 / rate
+        near = [p for p in capacity if abs(p - target) <= slack]
+        if not near:
+            continue
+        free = [p for p in near if result.get(p, 0) < capacity[p]]
+        best = min(free or near, key=lambda p: abs(p - target))
+        result[best] = result.get(best, 0) + 1
+    return result
 
 
 _states: dict[int, WatchState] = {}

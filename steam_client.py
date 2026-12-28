@@ -58,6 +58,7 @@ from typing import NamedTuple
 import aiohttp
 
 import cs_inspect
+import steam_fx
 from http_session import get_session
 from proxy_pool import ProxyPool, mask as mask_proxy
 # Текст исключений отсюда уходит прямо в Telegram, а в него попадает адрес
@@ -756,6 +757,9 @@ class Listing:
     # старая ссылка или число наклеек в ней не сошлось со страницей.
     sticker_wear: list[float] | None = None
     listing_id: str | None = None  # номер лота на маркете
+    # Цена как пришла: в сотых долях валюты Steam (price — всегда доллары).
+    native_cents: int = 0
+    currency: int = 1
 
 
 def market_hash_name_from_url(url: str) -> str:
@@ -889,6 +893,7 @@ async def fetch_all_listings(
     seen_ids: set[str] = set()
 
     raise_if_cooling_down()
+    await steam_fx.ensure_rates()
 
     # Сессия общая на процесс (см. http_session), своя тут больше не поднимается.
     # Раньше на каждый предмет заводилось новое TCP+TLS соединение к
@@ -1251,7 +1256,7 @@ _STICKER_PREFIX = "Sticker | "
 
 
 def parse_listings_page(text: str) -> tuple[list[Listing], bool, int]:
-    """(лоты порции, есть ли следующие, сколько строк прислал Steam). Ошибка Steam или чужая валюта — исключение."""
+    """(лоты порции, есть ли следующие, сколько строк прислал Steam). Ошибка Steam или валюта без курса — исключение."""
     global _parse_sample
     try:
         data = json.loads(text)["data"]
@@ -1266,25 +1271,16 @@ def parse_listings_page(text: str) -> tuple[list[Listing], bool, int]:
     rows = data.get("listings") or []
     _parse_totals["blocks"] += len(rows)
     out: list[Listing] = []
-    foreign = set()
     for row in rows:
         try:
             if not row.get("unPrice") or (row.get("asset") or {}).get("amount") == 0:
                 continue  # уже продан
-            if row["eCurrency"] != 1:
-                foreign.add(row["eCurrency"])
-                continue
             out.append(_parse_listing_row(row))
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             if _parse_sample is None:
                 _parse_sample = scrub(json.dumps(row, ensure_ascii=False)[:400])
                 log.warning("разбор лотов: строка не разобрана (%s: %s). Образец: %s",
                             type(e).__name__, e, _parse_sample)
-    if foreign and not out:
-        raise RuntimeError(
-            f"Steam отдал цены не в долларах (валюта {sorted(foreign)}) — смотрит на страну "
-            "адреса, с которого пришёл запрос. Нужен прокси США"
-        )
     _parse_totals["listings"] += len(out)
     _parse_totals["with_stickers"] += sum(1 for l in out if l.stickers)
     return out, bool(data.get("more")), len(rows)
@@ -1319,8 +1315,9 @@ def _parse_listing_row(row: dict) -> Listing:
         wear = cs_inspect.sticker_wears(link)
         if wear is not None and len(wear) != len(stickers):
             wear = None
+    cents, currency = int(row["unPrice"]) + int(row.get("unFee") or 0), int(row["eCurrency"])
     return Listing(
-        price=(int(row["unPrice"]) + int(row.get("unFee") or 0)) / 100,
+        price=round(steam_fx.to_usd(cents, currency), 2), native_cents=cents, currency=currency,
         stickers=stickers, inspect_link=link, sticker_wear=wear if stickers else None,
         listing_id=str(row["listingid"]),
     )
@@ -1329,8 +1326,10 @@ def _parse_listing_row(row: dict) -> Listing:
 # --- Стакан ---------------------------------------------------------------
 
 class OrderBook(NamedTuple):
-    sell: list[tuple[int, int]]  # (цена в центах, лотов), от дешёвых
-    buy: list[tuple[int, int]]   # (цена в центах, заявок), от дорогих
+    # Цены — в сотых долях валюты currency, как прислал Steam (см. steam_fx).
+    sell: list[tuple[int, int]]  # (цена, лотов), от дешёвых
+    buy: list[tuple[int, int]]   # (цена, заявок), от дорогих
+    currency: int = 1
 
 
 BOOK_REQUEST_INTERVAL = envcfg.env_float("BOOK_REQUEST_INTERVAL", 0.17)
@@ -1354,6 +1353,7 @@ async def fetch_order_book(market_hash_name: str) -> OrderBook:
         raise SteamRateLimited(
             f"Steam ответил 429 на запрос стакана — пауза ещё {book_cooldown_remaining() / 60:.0f} мин."
         )
+    await steam_fx.ensure_rates()
     await throttle_steam_request(scope="book", lane=_BOOK_LANE, interval=BOOK_REQUEST_INTERVAL)
     final_url, params = _build_request(_market_query_url("orderbook", "Load", [APP_ID, market_hash_name]))
     async with get_session().get(
@@ -1379,11 +1379,10 @@ def parse_order_book(text: str) -> OrderBook:
     except (ValueError, KeyError, TypeError, AttributeError):
         raise RuntimeError(
             f"Steam не отдал стакан. Начало ответа: {scrub(text[:200])!r}") from None
-    if currency != 1:
-        raise RuntimeError(f"Steam отдал стакан не в долларах (валюта {currency})")
     return OrderBook(
         sell=sorted(zip(sell[::2], sell[1::2])),
         buy=sorted(zip(buy[::2], buy[1::2]), reverse=True),
+        currency=currency,
     )
 
 
