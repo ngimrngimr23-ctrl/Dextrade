@@ -12920,8 +12920,6 @@ async def _on_startup(app: Application):
     for job in app.job_queue.get_jobs_by_name(HISTORY_JOB_NAME):
         job.schedule_removal()
     app.job_queue.run_once(price_history_job, when=90, name=HISTORY_JOB_NAME)
-    import market_probe  # временно: проверка запросов нового маркета
-    app.job_queue.run_once(market_probe.run, when=10, name="market_probe")
 
     # Сторож вебхука (см. webhook_watch_job). На long-polling он ничего не
     # делает: _tg_webhook_path там пустой.
