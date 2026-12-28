@@ -2413,12 +2413,24 @@ async def _watchlist_scan_item(
                 listings.append(listing)
 
     stopped: SteamRateLimited | None = None
+    opened: list[int] = []
     try:
         for start in starts:
-            await fetch_all_listings(
-                market_hash_name, max_listings=1, request_interval=request_interval,
-                start_at=start, on_page=on_page,
-            )
+            for attempt in (1, 2):
+                try:
+                    await fetch_all_listings(
+                        market_hash_name, max_listings=1, request_interval=request_interval,
+                        start_at=start, on_page=on_page,
+                    )
+                    opened.append(start)
+                    break
+                except steam_client.SteamBusy:
+                    # Второй раз порция обычно уже готова. Нет — остальное в
+                    # следующий заход, а пришедшее не выбрасываем.
+                    if attempt == 2 and not listings:
+                        raise
+        if len(opened) < len(starts):
+            whole = False
         if ladder and not listings:
             raise RuntimeError("Steam прислал пустой список лотов, хотя в стакане они есть")
     except SteamRateLimited as e:
@@ -2503,7 +2515,7 @@ async def _watchlist_scan_item(
     watch.mark(market_hash_name, ladder, returned)
     if stopped is not None:
         raise stopped
-    watch.finish(market_hash_name, ladder, starts, returned, whole)
+    watch.finish(market_hash_name, ladder, opened, returned, whole)
 
     # Пусто — молчим: автоскан идёт постоянно, и сообщение «ничего не нашлось»
     # на каждый предмет превратило бы его в спам.
@@ -2609,8 +2621,10 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     if steam_client.steam_cooldown_remaining("listings") <= 0:
         limit = min(limit, steam_pace.run_limit())
     jobs, pages = [], 0
-    for _, _, job in found:
-        if pages + len(job[4]) > limit:
+    # Пока есть ни разу не смотренные, новым лотам уже знакомых — половина захода.
+    untouched = any(rank == 1 for rank, _, _ in found)
+    for rank, _, job in found:
+        if pages + len(job[4]) > (limit // 2 if untouched and rank == 0 else limit):
             continue
         jobs.append(job)
         pages += len(job[4])

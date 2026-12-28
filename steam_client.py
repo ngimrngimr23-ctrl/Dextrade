@@ -918,8 +918,9 @@ _UA_HINTS = {
 
 
 # Просить ли лоты со входом в аккаунт. Меняет probe_listings: со входом и без
-# него Steam может считать лимит отдельно.
-listings_login = True
+# него Steam может считать лимит отдельно. По умолчанию без входа: 2026-12-28 со
+# входом был отказ, а через час без входа лоты пошли.
+listings_login = False
 
 
 async def probe_listings(market_hash_name: str, login: bool) -> bool:
@@ -1344,6 +1345,10 @@ _PROP_STICKER_WEAR = 4
 _STICKER_PREFIX = "Sticker | "
 
 
+class SteamBusy(RuntimeError):
+    """Код 10: Steam не успел собрать порцию. Сразу после этого она обычно уже готова."""
+
+
 def parse_listings_page(text: str) -> tuple[list[Listing], bool, int]:
     """(лоты порции, есть ли следующие, сколько строк прислал Steam). Ошибка Steam или валюта без курса — исключение."""
     global _parse_sample
@@ -1356,7 +1361,8 @@ def parse_listings_page(text: str) -> tuple[list[Listing], bool, int]:
         ) from None
     if code != 1:
         # 10 — Steam занят (Busy): бывает разово, добор в конце прогона повторит.
-        raise RuntimeError(f"Steam не отдал лоты: код {code} (временный сбой площадки)")
+        raise (SteamBusy if code == 10 else RuntimeError)(
+            f"Steam не отдал лоты: код {code} (временный сбой площадки)")
     rows = data.get("listings") or []
     _parse_totals["blocks"] += len(rows)
     out: list[Listing] = []
