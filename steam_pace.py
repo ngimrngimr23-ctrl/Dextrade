@@ -5,7 +5,7 @@
 растёт, пока отказов нет, и падает ниже числа, на котором отказ случился.
 
 Опора — журнал самого сервера за 2026-12-28: отказ пришёл, когда за час набралось
-около 200 запросов, и через 31 минуту ещё держался. Замеры из облака Claude тут не
+209 запросов (76 из них за последние 5 минут), и через 31 минуту ещё держался. Замеры из облака Claude тут не
 годятся: оно выходит с разных адресов, и лимит там кажется мягче. Прокси сюда не
 входят — у них свои адреса.
 """
@@ -25,11 +25,12 @@ log = logging.getLogger("steam_bot.pace")
 
 PATH = Path(__file__).parent / "steam_pace_local.json"
 WINDOW_SECONDS = 60 * 60
+STATE_VERSION = 2            # сменить, если прежний подобранный бюджет больше не годится
 RUNS_PER_WINDOW = 3          # бюджет часа делим на столько заходов
 RUN_GAP_SECONDS = 15 * 60    # пауза между заходами, пока есть недосмотренное
 REFUSED_PAUSE_SECONDS = 45 * 60
 CEILING_SECONDS = 24 * 3600  # сколько помним число, на котором Steam отказал
-BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 100))
+BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 140))
 BUDGET_MIN = 15
 BUDGET_MAX = 600
 
@@ -46,9 +47,9 @@ def load() -> bool:
     _loaded = True
     try:
         raw = json.loads(PATH.read_text(encoding="utf-8"))
-        if raw.get("window") != WINDOW_SECONDS:
-            # Прежний счёт шёл за 10 минут: числа не сравнить, известен только отказ на ~200.
-            _ceiling = (200, time.time())
+        if raw.get("version") != STATE_VERSION:
+            # Начинаем с чисел из журнала сервера: отказ на 209-м запросе за час.
+            _ceiling = (209, time.time())
             return True
         _budget = min(BUDGET_MAX, max(BUDGET_MIN, int(raw["budget"])))
         _raised_at = float(raw["raised_at"])
@@ -68,7 +69,7 @@ def save() -> None:
         return  # тесты и разовые запуски без бота файл не заводят
     tmp = PATH.with_suffix(".tmp")
     try:
-        tmp.write_text(json.dumps({"window": WINDOW_SECONDS, "budget": _budget, "raised_at": _raised_at, "sent": _sent, "ceiling": _ceiling}), encoding="utf-8")
+        tmp.write_text(json.dumps({"version": STATE_VERSION, "budget": _budget, "raised_at": _raised_at, "sent": _sent, "ceiling": _ceiling}), encoding="utf-8")
         os.replace(tmp, PATH)
     except OSError as e:
         log.warning("темп лотов: состояние не записано: %s", e)
