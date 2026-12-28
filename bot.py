@@ -2542,6 +2542,7 @@ class _BookPass(NamedTuple):
     waiting: int        # предметов, которым не хватило лимита порций на прогон
     errors: list        # (предмет, исключение)
     seconds: float
+    left_pages: int = 0  # сколько порций останется после этого захода
 
 
 async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSettings) -> _BookPass:
@@ -2567,8 +2568,10 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     queue = list(reversed(plan))
     blocked: list[SteamRateLimited] = []
 
+    all_pages = 0
+
     async def worker() -> None:
-        nonlocal checked
+        nonlocal checked, all_pages
         while queue and not blocked:
             name, check_stickers, check_floats = queue.pop()
             try:
@@ -2588,6 +2591,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
             starts = watch.plan(name, ladder, low, high)
             if starts:
                 part = starts if was_done else starts[:1]
+                all_pages += len(starts)
                 found.append((0 if was_done else 2 if touched else 1, name not in hot_names,
                               (name, check_stickers, check_floats, ladder, part, book.currency,
                                len(part) == len(starts))))
@@ -2611,11 +2615,12 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
         jobs.append(job)
         pages += len(job[4])
     waiting = len(found) - len(jobs)
+    left_pages = all_pages - pages
     refresh = [] if waiting else [
         job for _, job in sorted(stale, key=lambda e: e[0])[:max(0, limit - pages)]]
     jobs += refresh
     pages += len(refresh)
-    result = _BookPass(jobs, checked, waiting, errors, time.perf_counter() - started)
+    result = _BookPass(jobs, checked, waiting, errors, time.perf_counter() - started, left_pages)
     log.info(
         "watchlist: стаканы — прочитано %d из %d за %.0f с (ошибок %d%s), новое у %d, "
         "открываю %d порций у %d предметов, ждут следующего прогона %d (бюджет лотов %d за заход), перечитываю давно смотренных %d",
@@ -3062,18 +3067,46 @@ async def _run_watchlist_scan_body(
         _watchlist_running.discard(chat_id)
 
 
+def _eta(pages: int) -> str:
+    """Сколько займут столько порций: заход (порции и обход цен) плюс отдых между заходами."""
+    per_run = max(1, min(market_watch.PAGES_PER_RUN, steam_pace.budget()))
+    runs = math.ceil(pages / per_run)
+    minutes = pages * MIN_REQUEST_INTERVAL / 60 + runs * (steam_pace.REST_SECONDS / 60 + 0.5)
+    if minutes < 55:
+        return f"≈{max(10, round(minutes / 10) * 10)} мин"
+    return f"≈{minutes / 60:.1f}".replace(".0", "").replace(".", ",") + " ч"
+
+
+def _progress_bar(done: int, total: int) -> str:
+    filled = 10 if done >= total else int(done / total * 10)
+    return "▓" * filled + "░" * (10 - filled)
+
+
 def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, untouched: int, traffic: dict) -> str:
-    lines = [
-        f"Цены проверил у {books.checked} из {planned}, лоты открыл у {stats.items} "
-        f"({stats.listings} лотов, с наклейками {stats.with_stickers})."
-    ]
+    done = planned - untouched
+    lines = []
     if untouched:
-        lines.append(f"Самые дешёвые лоты посмотрел у {planned - untouched} из {planned} предметов, "
-                     "остальные — в следующих прогонах.")
-    elif unfinished:
-        lines.append(f"Самые дешёвые лоты посмотрел у всех. Первый глубокий проход: осталось {unfinished} предмет(ов), продолжу в следующем прогоне.")
-    elif books.waiting:
-        lines.append(f"На {books.waiting} предмет(ов) не хватило лимита, посмотрю в следующем прогоне.")
+        lines += [
+            f"📊 Проверено {done} из {planned} предметов",
+            f"{_progress_bar(done, planned)} {int(done / planned * 100)}%",
+            f"⏳ Осталось предметов: {untouched} (до {untouched * market_watch.DEFAULT_PAGE_LOTS} лотов), {_eta(untouched)}",
+            "Сначала смотрю 20 самых дешёвых лотов у каждого, потом остальные.",
+        ]
+    elif unfinished and books.left_pages:
+        lots = books.left_pages * market_watch.DEFAULT_PAGE_LOTS
+        lines += [
+            f"✅ Дешёвые лоты проверены у всех {planned} предметов",
+            f"⏳ Осталось лотов подороже: до {lots}, {_eta(books.left_pages)}",
+        ]
+    else:
+        lines.append(f"✅ Все {planned} предметов проверены, слежу за новыми лотами.")
+        if books.waiting:
+            lines.append(f"Предметов с новыми лотами в очереди: {books.waiting}, открою в следующий заход.")
+    lines.append("")
+    lines.append(f"За этот заход: предметов {stats.items}, лотов {stats.listings}, "
+                 f"из них с наклейками {stats.with_stickers}.")
+    if books.checked < planned:
+        lines.append(f"Цены прочитал у {books.checked} из {planned}.")
     if steam_client.STEAM_LOGIN_SECURE and not steam_login_active():
         lines.append(f"⚠️ {steam_login_status()[0].upper()}{steam_login_status()[1:]}.")
     if traffic["proxy"]:
@@ -3102,13 +3135,13 @@ def _format_scan_done(report: "WatchlistScanReport") -> str:
     if failed and not report.items:
         head = f"Готово: проверить не удалось ни одного предмета из {attempted}."
     elif report.found_any:
-        head = "Готово: есть новые находки — см. выше."
+        head = "🔔 Заход закончен: есть находки, они выше."
     else:
-        head = "Готово: ничего подходящего не нашлось."
+        head = "Заход закончен: находок нет."
 
     lines = [head]
     if report.note:
-        lines.append(report.note)
+        lines += ["", report.note]
     lines += scan_errors.summarize(errors, items=attempted)
     return "\n".join(lines)
 
