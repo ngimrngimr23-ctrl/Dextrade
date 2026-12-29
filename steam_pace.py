@@ -28,6 +28,9 @@ log = logging.getLogger("steam_bot.pace")
 
 PATH = Path(__file__).parent / "steam_pace_local.json"
 WINDOW_SECONDS = 60 * 60
+# Сутки только считаем: похоже, что Steam ограничивает не час, а число за сутки —
+# отказы 2026-12-29 шли при любом темпе (115, 80 и 44 в час). Проверяем по журналу.
+DAY_SECONDS = 24 * 3600
 STATE_VERSION = 3            # сменить, если прежний подобранный бюджет больше не годится
 RUNS_PER_WINDOW = 3          # ручному скану — такая доля бюджета часа
 # Автоскан открывает лоты по одному, равномерно, и один заход занимает столько.
@@ -42,7 +45,7 @@ BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 40))
 BUDGET_MIN = 15
 BUDGET_MAX = 600
 
-_sent: list[float] = []   # когда ушли запросы текущего окна
+_sent: list[float] = []   # когда ушли запросы за последние сутки
 _budget = BUDGET_START
 _raised_at = 0.0
 _ceiling: tuple[int, float] = (0, 0.0)  # (при каком бюджете отказал, когда)
@@ -85,9 +88,10 @@ def save() -> None:
 
 
 def _used() -> int:
-    edge = time.time() - WINDOW_SECONDS
-    _sent[:] = [t for t in _sent if t > edge]
-    return len(_sent)
+    """Запросов за последний час."""
+    now = time.time()
+    _sent[:] = [t for t in _sent if t > now - DAY_SECONDS]
+    return sum(1 for t in _sent if t > now - WINDOW_SECONDS)
 
 
 def budget() -> int:
@@ -153,6 +157,7 @@ def note_refused(first: bool) -> float | None:
         _ceiling = (_budget, time.time())
         _budget = max(BUDGET_MIN, int(_budget * REFUSED_SHARE))
         _raised_at = time.time()
-    log.warning("темп лотов: отказ после %d запросов за час, бюджет теперь %d в час", used, _budget)
+    log.warning("темп лотов: отказ после %d запросов за час и %d за сутки, бюджет теперь %d в час",
+                used, len(_sent), _budget)
     save()
     return REFUSED_PAUSE_SECONDS if used and first else None

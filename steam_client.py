@@ -921,12 +921,13 @@ _UA_HINTS = {
 # него Steam может считать лимит отдельно. По умолчанию без входа: 2026-12-28 со
 # входом был отказ, а через час без входа лоты пошли.
 listings_login = False
+PROBE_PAUSE_SECONDS = 45 * 60
 
 
 async def probe_listings(market_hash_name: str, login: bool) -> bool:
     """
     Один прямой запрос лотов во время паузы: отпустил ли Steam. Открылось — пауза
-    снимается, и дальше лоты просим тем же способом. Отказ паузу не удлиняет.
+    снимается, и дальше лоты просим тем же способом. Отказ — ждём следующей пробы.
     """
     global listings_login
     headers = {**_MARKET_HEADERS, "Cookie": steam_cookie_header()} if login else _MARKET_HEADERS
@@ -943,6 +944,12 @@ async def probe_listings(market_hash_name: str, login: bool) -> bool:
         return False
     log.info("проба лотов %s: HTTP %d", "со входом" if login else "без входа", status)
     if status != 200:
+        if status == 429:
+            # До следующей пробы молчим: иначе через минуты кончалась пауза и
+            # скан спрашивал ещё раз (2026-12-29: отказы в 16:36 и в 16:42).
+            state = _cooldown_state("listings")
+            state["cooldown_until"] = max(state["cooldown_until"], time.time() + PROBE_PAUSE_SECONDS)
+            await _persist_cooldown("listings")
         return False
     listings_login = login
     steam_pace.note_ok()

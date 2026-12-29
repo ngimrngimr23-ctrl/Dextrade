@@ -2419,19 +2419,18 @@ async def _watchlist_scan_item(
     opened: list[int] = []
     try:
         for start in starts:
-            for attempt in (1, 2):
-                try:
-                    await fetch_all_listings(
-                        market_hash_name, max_listings=1, request_interval=request_interval,
-                        start_at=start, on_page=on_page,
-                    )
-                    opened.append(start)
-                    break
-                except steam_client.SteamBusy:
-                    # Второй раз порция обычно уже готова. Нет — остальное в
-                    # следующий заход, а пришедшее не выбрасываем.
-                    if attempt == 2 and not listings:
-                        raise
+            try:
+                await fetch_all_listings(
+                    market_hash_name, max_listings=1, request_interval=request_interval,
+                    start_at=start, on_page=on_page,
+                )
+                opened.append(start)
+            except steam_client.SteamBusy:
+                # Сразу не повторяем: в журнале за 2026-12-28/29 повтор через
+                # секунды провалился 207 раз на 542 открытые порции — лимит уходил
+                # впустую. Повторит добор в конце захода, пришедшее не выбрасываем.
+                if not listings:
+                    raise
         if len(opened) < len(starts):
             whole = False
         if ladder and not listings:
@@ -2780,7 +2779,7 @@ async def _run_watchlist_scan_body(
                     _last_stop_notice[chat_id] = time.monotonic()
                     await bot.send_message(
                         chat_id=chat_id,
-                        text="⏸ Steam ещё не отдаёт лоты. Проверяю примерно раз в час и напишу, когда откроет.")
+                        text="⏸ Steam ещё не отдаёт лоты. Проверяю примерно раз в 40 минут и напишу, когда откроет.")
                 return None
             except Exception as e:  # noqa: BLE001 — пробный запрос ничего не решает
                 log.info("watchlist: пробный запрос лотов: %s", type(e).__name__)
@@ -3097,7 +3096,7 @@ async def _run_watchlist_scan_body(
                 wait = blocking_cooldown() / 60
                 text = (
                     f"⏸ Steam пока не отдаёт лоты: успел открыть {stats.items} предмет(ов). "
-                    "Проверяю примерно раз в час и сам продолжу, запускать ничего не нужно."
+                    "Проверяю примерно раз в 40 минут и сам продолжу, запускать ничего не нужно."
                     if wait > 0 else f"⏸ Скан остановлен на «{market_hash_name}»: {e}"
                 )
                 await bot.send_message(chat_id=chat_id, text=scan_errors.scrub(text))
@@ -3389,13 +3388,13 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
         log.warning("проверка маркета, лоты: %s: %s", type(e).__name__, scan_errors.scrub(str(e)))
 
 
-_PROBE_EVERY_SECONDS = 60 * 60
+_PROBE_EVERY_SECONDS = 35 * 60
 _last_probe = float("-inf")
 _probe_with_login = False
 
 
 async def _probe_steam() -> bool:
-    """Раз в час во время паузы — один запрос лотов, по очереди без входа и со входом."""
+    """Раз в 40 минут (шаг автоскана) во время паузы — один запрос лотов, по очереди без входа и со входом."""
     global _last_probe, _probe_with_login
     if time.monotonic() - _last_probe < _PROBE_EVERY_SECONDS:
         return False
