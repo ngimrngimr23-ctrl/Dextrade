@@ -29,7 +29,10 @@ STATE_VERSION = 2            # сменить, если прежний подо�
 RUNS_PER_WINDOW = 3          # бюджет часа делим на столько заходов
 RUN_GAP_SECONDS = 15 * 60    # пауза между заходами, пока есть недосмотренное
 REFUSED_PAUSE_SECONDS = 45 * 60
-CEILING_SECONDS = 24 * 3600  # сколько помним число, на котором Steam отказал
+CEILING_SECONDS = 7 * 24 * 3600  # сколько помним число, на котором Steam отказал
+# Какую долю от отказного числа считаем безопасной. Отказ стоит дорого: 2026-12-29
+# после него Steam молчал больше 3,5 часа, это сотни несделанных запросов.
+SAFE_SHARE = 0.7
 BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 140))
 BUDGET_MIN = 15
 BUDGET_MAX = 600
@@ -98,7 +101,7 @@ def run_limit() -> int:
 def _cap() -> int:
     used, at = _ceiling
     if used and time.time() - at < CEILING_SECONDS:
-        return max(BUDGET_MIN, int(used * 0.85))
+        return max(BUDGET_MIN, int(used * SAFE_SHARE))
     return BUDGET_MAX
 
 
@@ -123,7 +126,7 @@ def note_refused(first: bool) -> float | None:
     global _budget, _raised_at, _ceiling
     used = _used()
     if used and first:
-        _budget = max(BUDGET_MIN, min(_budget, int(used * 0.7)))
+        _budget = max(BUDGET_MIN, min(_budget, int(used * SAFE_SHARE)))
         _raised_at = time.time()
         _ceiling = (used, time.time())
     log.warning("темп лотов: отказ после %d запросов за час, бюджет теперь %d в час", used, _budget)
