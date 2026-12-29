@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -26,8 +27,11 @@ log = logging.getLogger("steam_bot.pace")
 PATH = Path(__file__).parent / "steam_pace_local.json"
 WINDOW_SECONDS = 60 * 60
 STATE_VERSION = 2            # сменить, если прежний подобранный бюджет больше не годится
-RUNS_PER_WINDOW = 3          # бюджет часа делим на столько заходов
-RUN_GAP_SECONDS = 15 * 60    # пауза между заходами, пока есть недосмотренное
+RUNS_PER_WINDOW = 3          # ручному скану — такая доля бюджета часа
+# Автоскан открывает лоты по одному, равномерно, и один заход занимает столько.
+# Раньше он слал пачку из 40 и заново читал цены всех предметов каждые 20 минут:
+# 2026-12-29 Steam отказал при 115 порциях за час и 2173 запросах всего.
+RUN_SECONDS = 40 * 60
 REFUSED_PAUSE_SECONDS = 45 * 60
 CEILING_SECONDS = 7 * 24 * 3600  # сколько помним число, на котором Steam отказал
 # Какую долю от отказного числа считаем безопасной. Отказ стоит дорого: 2026-12-29
@@ -42,6 +46,7 @@ _budget = BUDGET_START
 _raised_at = 0.0
 _ceiling: tuple[int, float] = (0, 0.0)  # (на каком запросе отказал, когда)
 _loaded = False
+_next_turn = 0.0  # когда автоскану можно открыть следующую порцию (monotonic)
 
 
 def load() -> bool:
@@ -93,8 +98,26 @@ def left() -> int:
     return max(0, _budget - _used())
 
 
-def run_limit() -> int:
-    """Сколько запросов отдать одному заходу."""
+async def wait_turn(pages: int, stopped) -> bool:
+    """
+    Дождаться очереди автоскана: порции идут равномерно, а не пачкой.
+    stopped — «бот останавливается?»; False — да, запрос не слать.
+    """
+    global _next_turn
+    while not stopped():
+        wait = _next_turn - time.monotonic()
+        if wait <= 0 and left() > 0:
+            _next_turn = time.monotonic() + pages * WINDOW_SECONDS / _budget
+            return True
+        # Коротко: остановка бота не должна ждать своей очереди.
+        await asyncio.sleep(min(5.0, wait) if wait > 0 else 5.0)
+    return False
+
+
+def run_limit(paced: bool = False) -> int:
+    """Сколько запросов отдать одному заходу. paced — равномерный, лимит сам освободится по ходу."""
+    if paced:
+        return max(1, _budget * RUN_SECONDS // WINDOW_SECONDS)
     return min(left(), math.ceil(_budget / RUNS_PER_WINDOW))
 
 

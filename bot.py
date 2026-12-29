@@ -465,6 +465,9 @@ _arb_running: set[int] = set()
 # chat_id -> идёт прогон вотчлиста прямо сейчас — защита от наложения тиков,
 # если сканирование всех предметов не укладывается в заданный интервал.
 _watchlist_running: set[int] = set()
+SCAN_RUNNING_TEXT = (
+    "Скан уже идёт: открываю лоты по одному, чтобы Steam не закрыл доступ. "
+    "Находки приходят сразу, запускать ничего не нужно.")
 
 # То же для /markets и /dips. Раньше замков тут не было и они были не нужны:
 # при max_concurrent_updates=1 два прогона физически не могли пойти
@@ -1008,7 +1011,7 @@ async def _scan_hot(update, context, chat_id: int, def_min: float, def_max: floa
         return
 
     if chat_id in _watchlist_running:
-        await update.message.reply_text("Скан вотчлиста уже идёт, дождись его окончания.")
+        await update.message.reply_text(SCAN_RUNNING_TEXT)
         return
     cooldown = blocking_cooldown()
     if cooldown > 0:
@@ -2557,7 +2560,8 @@ class _BookPass(NamedTuple):
     left_pages: int = 0  # сколько порций останется после этого захода
 
 
-async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSettings) -> _BookPass:
+async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSettings,
+                      paced: bool = False) -> _BookPass:
     """
     Стаканы всех предметов плана -> порции лотов, которые стоит открыть.
 
@@ -2619,7 +2623,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     # Пока лоты берём с адреса сервера — не больше подобранного бюджета.
     limit = market_watch.PAGES_PER_RUN
     if steam_client.steam_cooldown_remaining("listings") <= 0:
-        limit = min(limit, steam_pace.run_limit())
+        limit = min(limit, steam_pace.run_limit(paced))
     jobs, pages = [], 0
     # Пока есть ни разу не смотренные, новым лотам уже знакомых — половина захода.
     untouched = any(rank == 1 for rank, _, _ in found)
@@ -2653,7 +2657,7 @@ SCAN_HOT = "hot"      # /scan: только приоритетные
 
 async def _run_watchlist_scan(
     bot, chat_id: int, request_interval: float | None = None, *, mode: str = SCAN_CYCLE,
-    bundle: dict | None = None,
+    bundle: dict | None = None, stopped=None,
 ) -> WatchlistScanReport | None:
     """
     Скан вотчлиста — без приоритета к Steam, даже из команды (/scanall, /scan):
@@ -2663,7 +2667,7 @@ async def _run_watchlist_scan(
     token = set_steam_priority(False)
     try:
         return await _run_watchlist_scan_body(
-            bot, chat_id, request_interval, mode=mode, bundle=bundle,
+            bot, chat_id, request_interval, mode=mode, bundle=bundle, stopped=stopped,
         )
     finally:
         reset_steam_priority(token)
@@ -2671,7 +2675,7 @@ async def _run_watchlist_scan(
 
 async def _run_watchlist_scan_body(
     bot, chat_id: int, request_interval: float | None = None, *, mode: str = SCAN_CYCLE,
-    bundle: dict | None = None,
+    bundle: dict | None = None, stopped=None,
 ) -> WatchlistScanReport | None:
     """
     Прогоняет весь вотчлист чата разом — общая логика для джобы по расписанию
@@ -2679,6 +2683,9 @@ async def _run_watchlist_scan_body(
     не запустился вообще (пустой список / уже идёт другой прогон) — в этом
     случае отчёт "Готово" слать нечего, само событие уже понятно из другого
     сообщения (или его специально не шлют, как при паузе автоскана).
+
+    stopped — «бот останавливается?». Задан — заход идёт равномерно, по одной
+    порции (автоскан, см. steam_pace.wait_turn); None — сразу, как у /scanall.
     """
     if chat_id in _watchlist_running:
         log.info("watchlist: прогон для chat_id=%s уже идёт, пропускаю повторный запуск", chat_id)
@@ -2778,7 +2785,7 @@ async def _run_watchlist_scan_body(
             except Exception as e:  # noqa: BLE001 — пробный запрос ничего не решает
                 log.info("watchlist: пробный запрос лотов: %s", type(e).__name__)
         try:
-            books = await _read_books(chat_id, plan, hot_names, settings)
+            books = await _read_books(chat_id, plan, hot_names, settings, stopped is not None)
         except SteamRateLimited as e:
             log.warning("watchlist: chat_id=%s стаканы недоступны: %s", chat_id, e)
             if mode != SCAN_CYCLE:
@@ -2800,6 +2807,8 @@ async def _run_watchlist_scan_body(
         sticker_prices_before = pricing.sticker_price_totals()
         take_lock_wait()  # обнуляем счётчик очереди на полосу перед прогоном
 
+        # Равномерно — только с адреса сервера: у прокси свой счёт.
+        paced = stopped is not None and steam_client.steam_cooldown_remaining("listings") <= 0
         queue: asyncio.Queue = asyncio.Queue()
         for entry in books.jobs:
             queue.put_nowait(entry)
@@ -2816,6 +2825,13 @@ async def _run_watchlist_scan_body(
                         queue.get_nowait())
                 except asyncio.QueueEmpty:
                     return
+                if paced:
+                    watch.save()  # заход долгий: перезапуск бота не должен его обнулить
+                    if not await steam_pace.wait_turn(len(starts), stopped) or await get_watch_paused(chat_id):
+                        log.info("watchlist: заход прерван, осталось предметов %d", queue.qsize() + 1)
+                        while not queue.empty():
+                            queue.get_nowait()
+                        return
                 try:
                     found = await _watchlist_scan_item(
                         bot, chat_id, market_hash_name, min_value, max_markup,
@@ -2852,7 +2868,7 @@ async def _run_watchlist_scan_body(
         # Параллельность нужна не чтобы просить чаще, а чтобы не простаивать:
         # пока по одному предмету идёт разбор ответа и походы в Upstash,
         # запрос по следующему уже в пути.
-        workers = min(SCAN_CONCURRENCY, max(1, len(books.jobs)))
+        workers = 1 if paced else min(SCAN_CONCURRENCY, max(1, len(books.jobs)))
         await asyncio.gather(*(worker() for _ in range(workers)))
 
         # Второй заход по упавшим предметам.
@@ -3403,7 +3419,9 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
                 "watchlist: chat_id=%s пропускает прогон — кулдаун Steam ещё %.0f мин", chat_id, cooldown / 60
             )
             return
-        report = await _run_watchlist_scan(context.bot, chat_id)
+
+        report = await _run_watchlist_scan(
+            context.bot, chat_id, stopped=lambda: not context.application.running)
         # Прогоны теперь идут каждые несколько минут, поэтому пустые итоги шлём не
         # чаще раза в час; находки приходят сразу своими сообщениями.
         if report is not None and (
@@ -3423,7 +3441,7 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
         # у Steam освободится лимит.
         soon = blocking_cooldown() / 60
         if report is not None and report.waiting:
-            soon = max(soon, steam_pace.RUN_GAP_SECONDS / 60)
+            soon = max(soon, (steam_pace.RUN_SECONDS - report.wall) / 60, 0.5)
         _schedule_watchlist_job(context.job_queue, chat_id, min(interval, soon + 0.5) if soon else interval)
 
 
@@ -10593,7 +10611,7 @@ async def scanall(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     if chat_id in _watchlist_running:
-        await update.message.reply_text("Скан вотчлиста уже идёт, дождись его окончания.")
+        await update.message.reply_text(SCAN_RUNNING_TEXT)
         return
     cooldown = blocking_cooldown()
     if cooldown > 0:
