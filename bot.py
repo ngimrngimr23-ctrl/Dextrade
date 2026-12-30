@@ -2561,6 +2561,8 @@ class _BookPass(NamedTuple):
 
 # На столько приоритетный предмет обгоняет в очереди обычный.
 HOT_HEAD_START_SECONDS = 6 * 3600
+# Новым лотам — 1/4 захода: сначала заканчиваем широкий скан (решение владельца 2026-12-30).
+NEW_LOTS_SHARE = 4
 
 
 async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSettings,
@@ -2569,7 +2571,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     Стаканы всех предметов плана -> порции лотов, которые стоит открыть.
 
     Порядок при нехватке лимита: сначала новые лоты там, где первый проход закончен;
-    (не больше половины захода); потом по одной порции самых дешёвых у всех, кого ещё
+    (не больше четверти захода); потом по одной порции самых дешёвых у всех, кого ещё
     не смотрели; и только потом вглубь, тоже по порции. Внутри — кого дольше не открывали. Иначе лимит уходил на 10 предметов целиком, а остальные
     сотни ждали сутки (2026-12-28).
     """
@@ -2632,12 +2634,12 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     if steam_client.steam_cooldown_remaining("listings") <= 0:
         limit = min(limit, steam_pace.run_limit(paced))
     jobs, pages = [], 0
-    # Пока есть недосмотренные, новым лотам уже знакомых — половина захода. Ночью
+    # Пока есть недосмотренные, новым лотам уже знакомых — четверть захода. Ночью
     # 2026-12-30 они забирали весь: 94 порции ушли на одни и те же 36 предметов.
     unfinished = any(rank for rank, _, _ in found)
     later = []
     for rank, _, job in found:
-        if pages + len(job[4]) > (limit // 2 if unfinished and rank == 0 else limit):
+        if pages + len(job[4]) > (limit // NEW_LOTS_SHARE if unfinished and rank == 0 else limit):
             later.append(job)
             continue
         jobs.append(job)
@@ -3128,9 +3130,11 @@ async def _run_watchlist_scan_body(
         _watchlist_running.discard(chat_id)
 
 
-def _eta(pages: int) -> str:
-    """Сколько займут столько порций при нынешнем бюджете."""
-    minutes = pages / steam_pace.budget() * 60
+def _eta(pages: int, stats) -> str:
+    """Сколько займут столько порций: часть лимита уходит на новые лоты и на сбои Steam."""
+    failed = len(stats.errors)
+    useful = max(0.3, stats.items / (stats.items + failed)) if stats.items else 0.6
+    minutes = pages / (steam_pace.budget() * useful * (1 - 1 / NEW_LOTS_SHARE)) * 60
     if minutes < 55:
         return f"≈{max(10, round(minutes / 10) * 10)} мин"
     return f"≈{minutes / 60:.1f}".replace(".0", "").replace(".", ",") + " ч"
@@ -3148,14 +3152,14 @@ def _scan_note(books: _BookPass, planned: int, stats, unfinished: int, untouched
         lines += [
             f"📊 Проверено {done} из {planned} предметов",
             f"{_progress_bar(done, planned)} {int(done / planned * 100)}%",
-            f"⏳ Осталось предметов: {untouched} (до {untouched * market_watch.DEFAULT_PAGE_LOTS} лотов), {_eta(untouched)}",
+            f"⏳ Осталось предметов: {untouched} (до {untouched * market_watch.DEFAULT_PAGE_LOTS} лотов), {_eta(untouched, stats)}",
             "Сначала смотрю 20 самых дешёвых лотов у каждого, потом остальные.",
         ]
     elif unfinished and books.left_pages:
         lots = books.left_pages * market_watch.DEFAULT_PAGE_LOTS
         lines += [
             f"✅ Дешёвые лоты проверены у всех {planned} предметов",
-            f"⏳ Осталось лотов подороже: до {lots}, {_eta(books.left_pages)}",
+            f"⏳ Осталось лотов подороже: до {lots}, {_eta(books.left_pages, stats)}",
         ]
     else:
         lines.append(f"✅ Все {planned} предметов проверены, слежу за новыми лотами.")
