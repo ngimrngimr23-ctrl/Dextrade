@@ -3134,10 +3134,12 @@ def _eta(pages: int, stats) -> str:
     """Сколько займут столько порций: часть лимита уходит на новые лоты и на сбои Steam."""
     failed = len(stats.errors)
     useful = max(0.3, stats.items / (stats.items + failed)) if stats.items else 0.6
-    minutes = pages / (steam_pace.budget() * useful * (1 - 1 / NEW_LOTS_SHARE)) * 60
+    minutes = pages / (steam_pace.per_day() * useful * (1 - 1 / NEW_LOTS_SHARE)) * 24 * 60
     if minutes < 55:
         return f"≈{max(10, round(minutes / 10) * 10)} мин"
-    return f"≈{minutes / 60:.1f}".replace(".0", "").replace(".", ",") + " ч"
+    hours = minutes / 60
+    size, unit = (hours / 24, "дн.") if hours >= 48 else (hours, "ч")
+    return f"≈{size:.1f}".replace(".0", "").replace(".", ",") + " " + unit
 
 
 def _progress_bar(done: int, total: int) -> str:
@@ -3438,8 +3440,11 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        # Заход, начатый под конец ночи, на дневном темпе тянулся бы часами.
+        deadline = time.monotonic() + 1.5 * steam_pace.RUN_SECONDS
         report = await _run_watchlist_scan(
-            context.bot, chat_id, stopped=lambda: not context.application.running)
+            context.bot, chat_id,
+            stopped=lambda: not context.application.running or time.monotonic() > deadline)
         # Прогоны теперь идут каждые несколько минут, поэтому пустые итоги шлём не
         # чаще раза в час; находки приходят сразу своими сообщениями.
         if report is not None and (
