@@ -109,6 +109,10 @@ class WatchState:
         rec = self.items.get(name, {})
         return bool(rec.get("done") or rec.get("seen"))
 
+    def opened_at(self, name: str) -> float:
+        """Когда в последний раз открывали лоты предмета, 0 — никогда."""
+        return self.items.get(name, {}).get("at", 0.0)
+
     def note_page_size(self, lots: int) -> None:
         # Круглые числа: одна случайно короткая порция не должна сбить ровный шаг.
         if lots > 0 and lots % 10 == 0 and lots != self.page_lots:

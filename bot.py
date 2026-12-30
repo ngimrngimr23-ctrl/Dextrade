@@ -2559,14 +2559,18 @@ class _BookPass(NamedTuple):
     left_pages: int = 0  # сколько порций останется после этого захода
 
 
+# На столько приоритетный предмет обгоняет в очереди обычный.
+HOT_HEAD_START_SECONDS = 6 * 3600
+
+
 async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSettings,
                       paced: bool = False) -> _BookPass:
     """
     Стаканы всех предметов плана -> порции лотов, которые стоит открыть.
 
     Порядок при нехватке лимита: сначала новые лоты там, где первый проход закончен;
-    потом по одной порции самых дешёвых у всех, кого ещё не смотрели; и только потом
-    вглубь, тоже по порции. Иначе лимит уходил на 10 предметов целиком, а остальные
+    (не больше половины захода); потом по одной порции самых дешёвых у всех, кого ещё
+    не смотрели; и только потом вглубь, тоже по порции. Внутри — кого дольше не открывали. Иначе лимит уходил на 10 предметов целиком, а остальные
     сотни ждали сутки (2026-12-28).
     """
     started = time.perf_counter()
@@ -2575,6 +2579,10 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     # Запас 2% — на расхождение биржевого курса с курсом Steam.
     def bound(dollars: float | None, currency: int, slack: float) -> int | None:
         return None if dollars is None else round(steam_fx.from_usd(dollars * slack, currency))
+
+    def turn(name: str) -> float:
+        """Меньше — раньше в очереди: кого дольше не открывали, приоритетным фора."""
+        return watch.opened_at(name) - (HOT_HEAD_START_SECONDS if name in hot_names else 0)
 
     found: list = []
     stale: list = []  # (когда смотрели, задание) — перечитать, если останется лимит
@@ -2607,7 +2615,7 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
             if starts:
                 part = starts if was_done else starts[:1]
                 all_pages += len(starts)
-                found.append((0 if was_done else 2 if touched else 1, name not in hot_names,
+                found.append((0 if was_done else 2 if touched else 1, turn(name),
                               (name, check_stickers, check_floats, ladder, part, book.currency,
                                len(part) == len(starts))))
             elif (again := watch.refresh(name, ladder, low, high)) is not None:
@@ -2624,13 +2632,20 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     if steam_client.steam_cooldown_remaining("listings") <= 0:
         limit = min(limit, steam_pace.run_limit(paced))
     jobs, pages = [], 0
-    # Пока есть ни разу не смотренные, новым лотам уже знакомых — половина захода.
-    untouched = any(rank == 1 for rank, _, _ in found)
+    # Пока есть недосмотренные, новым лотам уже знакомых — половина захода. Ночью
+    # 2026-12-30 они забирали весь: 94 порции ушли на одни и те же 36 предметов.
+    unfinished = any(rank for rank, _, _ in found)
+    later = []
     for rank, _, job in found:
-        if pages + len(job[4]) > (limit // 2 if untouched and rank == 0 else limit):
+        if pages + len(job[4]) > (limit // 2 if unfinished and rank == 0 else limit):
+            later.append(job)
             continue
         jobs.append(job)
         pages += len(job[4])
+    for job in later:
+        if pages + len(job[4]) <= limit:
+            jobs.append(job)
+            pages += len(job[4])
     waiting = len(found) - len(jobs)
     left_pages = all_pages - pages
     refresh = [] if waiting else [
