@@ -2449,7 +2449,9 @@ async def _watchlist_scan_item(
             # чтобы показать причину в чате (см. scan_errors). Счётчик failed
             # note_error двигает сам.
             stats.note_error(market_hash_name, e)
-        # Порции до сбоя не отмечены просмотренными — придут в следующий прогон.
+        # Порции до сбоя не отмечены просмотренными — придут в следующий прогон, но в
+        # конец очереди: иначе одни и те же сбойные предметы занимали её начало.
+        watch.note_failed(market_hash_name)
         return False
 
     if stats is not None:
@@ -2547,6 +2549,7 @@ class WatchlistScanReport(NamedTuple):
     lock_wait: float = 0.0
     note: str = ""
     waiting: int = 0  # сколько предметов ждёт следующего прогона из-за лимита
+    left_lots: int = 0  # сколько лотов осталось до конца широкого скана
 
 
 class _BookPass(NamedTuple):
@@ -2584,8 +2587,8 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
         return None if dollars is None else round(steam_fx.from_usd(dollars * slack, currency))
 
     def turn(name: str) -> float:
-        """Меньше — раньше в очереди: кого дольше не открывали, приоритетным фора."""
-        return watch.opened_at(name) - (HOT_HEAD_START_SECONDS if name in hot_names else 0)
+        """Меньше — раньше в очереди: кого дольше не трогали, приоритетным фора."""
+        return watch.tried_at(name) - (HOT_HEAD_START_SECONDS if name in hot_names else 0)
 
     found: list = []
     stale: list = []  # (когда смотрели, задание) — перечитать, если останется лимит
@@ -3125,6 +3128,7 @@ async def _run_watchlist_scan_body(
             # именно между ними делится пауза троттлинга.
             lanes=used_lanes, retries=run_retries, lock_wait=lock_wait, note=note,
             waiting=unfinished or books.waiting,
+            left_lots=books.left_pages * market_watch.DEFAULT_PAGE_LOTS,
         )
     finally:
         _watchlist_running.discard(chat_id)
@@ -3222,7 +3226,7 @@ async def _after_auto_scan(bot, chat_id: int, report: "WatchlistScanReport") -> 
     busy = [e for e in errors if _looks_temporary(e[1])]
     scan_digest.add(
         chat_id, items=report.items, lots=report.profile.listings, offers=report.profile.sent,
-        busy=len(busy), progress=report.note.split("\n\nЗа этот заход")[0])
+        busy=len(busy), left=report.left_lots)
     # Временные сбои бывают в каждом заходе. Но если не открылось совсем ничего —
     # это уже не случайность.
     broken = errors if len(errors) >= 5 and not report.items else [
@@ -3436,17 +3440,15 @@ async def market_check_job(context: ContextTypes.DEFAULT_TYPE):
 
 _PROBE_EVERY_SECONDS = 35 * 60
 _last_probe = float("-inf")
-_probe_with_login = False
 
 
 async def _probe_steam() -> bool:
-    """Раз в 40 минут (шаг автоскана) во время паузы — один запрос лотов, по очереди без входа и со входом."""
-    global _last_probe, _probe_with_login
+    """Раз в 40 минут (шаг автоскана) во время паузы — один запрос лотов."""
+    global _last_probe
     if time.monotonic() - _last_probe < _PROBE_EVERY_SECONDS:
         return False
     _last_probe = time.monotonic()
-    login, _probe_with_login = _probe_with_login and steam_login_active(), not _probe_with_login
-    return await steam_client.probe_listings("AK-47 | Redline (Field-Tested)", login)
+    return await steam_client.probe_listings("AK-47 | Redline (Field-Tested)", steam_login_active())
 
 
 async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):

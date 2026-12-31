@@ -76,7 +76,8 @@ class WatchState:
             self.items = {
                 name: {"seen": {int(p): int(n) for p, n in rec["seen"].items()},
                        "miss": {int(p): int(n) for p, n in rec.get("miss", {}).items()},
-                       "done": bool(rec.get("done")), "at": float(rec.get("at") or 0)}
+                       "done": bool(rec.get("done")), "at": float(rec.get("at") or 0),
+                       "tried": float(rec.get("tried") or 0)}
                 for name, rec in raw["items"].items()
             }
         except FileNotFoundError:
@@ -98,7 +99,7 @@ class WatchState:
             log.warning("market_watch: состояние не записано: %s", e)
 
     def _rec(self, name: str) -> dict:
-        return self.items.setdefault(name, {"seen": {}, "miss": {}, "done": False, "at": 0.0})
+        return self.items.setdefault(name, {"seen": {}, "miss": {}, "done": False, "at": 0.0, "tried": 0.0})
 
     def is_done(self, name: str) -> bool:
         """Первый проход по предмету закончен."""
@@ -109,9 +110,13 @@ class WatchState:
         rec = self.items.get(name, {})
         return bool(rec.get("done") or rec.get("seen"))
 
-    def opened_at(self, name: str) -> float:
-        """Когда в последний раз открывали лоты предмета, 0 — никогда."""
-        return self.items.get(name, {}).get("at", 0.0)
+    def tried_at(self, name: str) -> float:
+        """Когда в последний раз открывали или пытались открыть лоты, 0 — никогда."""
+        rec = self.items.get(name, {})
+        return max(rec.get("at", 0.0), rec.get("tried", 0.0))
+
+    def note_failed(self, name: str) -> None:
+        self._rec(name)["tried"] = time.time()
 
     def note_page_size(self, lots: int) -> None:
         # Круглые числа: одна случайно короткая порция не должна сбить ровный шаг.

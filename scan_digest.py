@@ -34,10 +34,13 @@ def _chat(chat_id: int) -> dict:
         except (OSError, ValueError) as e:
             log.warning("сводка: состояние не прочитано: %s", type(e).__name__)
             _chats = {}
-    return _chats.setdefault(str(chat_id), {
+    fresh = {
         "since": time.time(), "runs": 0, "items": 0, "lots": 0, "offers": 0, "busy": 0,
-        "progress": "", "closed": False, "errors": {},
-    })
+        "left": 0, "left_before": None, "left_at": 0.0, "closed": False, "errors": {},
+    }
+    # Поверх — сохранённое: в файле прежней версии новых полей ещё нет.
+    chat = _chats[str(chat_id)] = {**fresh, **_chats.get(str(chat_id), {})}
+    return chat
 
 
 def _save() -> None:
@@ -49,12 +52,15 @@ def _save() -> None:
         log.warning("сводка: состояние не записано: %s", e)
 
 
-def add(chat_id: int, *, items: int, lots: int, offers: int, busy: int, progress: str) -> None:
-    """Заход закончен. busy — сколько предметов Steam не отдал из-за временного сбоя."""
+def add(chat_id: int, *, items: int, lots: int, offers: int, busy: int, left: int) -> None:
+    """Заход закончен. busy — сколько предметов Steam не отдал из-за временного сбоя,
+    left — сколько лотов осталось до конца широкого скана."""
     chat = _chat(chat_id)
     for key, value in (("runs", 1), ("items", items), ("lots", lots), ("offers", offers), ("busy", busy)):
         chat[key] += value
-    chat["progress"] = progress or chat["progress"]
+    if chat["left_before"] is None:
+        chat.update(left_before=left, left_at=time.time())
+    chat["left"] = left
     _save()
 
 
@@ -79,6 +85,20 @@ def new_error(chat_id: int, reason: str) -> bool:
     return True
 
 
+def _progress(chat: dict) -> list[str]:
+    """Срок считаем по тому, как убывало на деле: новые лоты появляются всё время."""
+    before, left = chat["left_before"], chat["left"]
+    if not left:
+        return ["✅ Широкий скан закончен, слежу за новыми лотами."]
+    lines = [f"Широкий скан: осталось до {left} лотов (было {before})."]
+    if before > left:
+        days = (time.time() - chat["left_at"]) / 86400 * left / (before - left)
+        lines.append(f"⏳ С такой скоростью ещё ≈{days:.0f} дн." if days >= 2 else f"⏳ С такой скоростью ещё ≈{days * 24:.0f} ч.")
+    elif chat["runs"] > 1:
+        lines.append("⚠️ Новые лоты появляются быстрее, чем Steam даёт их открыть.")
+    return lines
+
+
 def text(chat_id: int) -> str:
     chat = _chat(chat_id)
     since = dt.datetime.fromtimestamp(chat["since"], MSK).strftime("%H:%M")
@@ -89,8 +109,8 @@ def text(chat_id: int) -> str:
             lines.append(f"Временных сбоев Steam: {chat['busy']}, эти предметы открою позже.")
     else:
         lines.append("Лоты за это время не открывал.")
-    if chat["progress"]:
-        lines += ["", chat["progress"]]
+    if chat["left_before"] is not None:
+        lines += ["", *_progress(chat)]
     lines += ["", "⏸ Сейчас Steam лоты не отдаёт, продолжу сам." if chat["closed"]
               else "▶️ Сейчас Steam лоты отдаёт, скан идёт."]
     return "\n".join(lines)
@@ -98,5 +118,8 @@ def text(chat_id: int) -> str:
 
 def reset(chat_id: int) -> None:
     """Сводка отправлена, считаем заново."""
-    _chat(chat_id).update(since=time.time(), runs=0, items=0, lots=0, offers=0, busy=0)
+    chat = _chat(chat_id)
+    if chat["left_before"] is not None:
+        chat.update(left_before=chat["left"], left_at=time.time())
+    chat.update(since=time.time(), runs=0, items=0, lots=0, offers=0, busy=0)
     _save()

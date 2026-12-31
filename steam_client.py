@@ -917,19 +917,18 @@ _UA_HINTS = {
 }
 
 
-# Просить ли лоты со входом в аккаунт. Меняет probe_listings: со входом и без
-# него Steam может считать лимит отдельно. По умолчанию без входа: 2026-12-28 со
-# входом был отказ, а через час без входа лоты пошли.
-listings_login = False
+# Лоты просим со входом в аккаунт, если он есть. Журнал за 2026-12-29..31: без входа
+# «код 10» приходил примерно на каждый второй запрос, со входом — на 10 из 700.
+# Раньше способ выбирала удачная проба, и большую часть времени бот шёл без входа.
+listings_login = True
 PROBE_PAUSE_SECONDS = 45 * 60
 
 
 async def probe_listings(market_hash_name: str, login: bool) -> bool:
     """
     Один прямой запрос лотов во время паузы: отпустил ли Steam. Открылось — пауза
-    снимается, и дальше лоты просим тем же способом. Отказ — ждём следующей пробы.
+    снимается. Отказ — ждём следующей пробы.
     """
-    global listings_login
     headers = {**_MARKET_HEADERS, "Cookie": steam_cookie_header()} if login else _MARKET_HEADERS
     url, params = _build_request(listings_api_url(market_hash_name, 0))
     await throttle_steam_request(scope="listings", lane="")
@@ -951,7 +950,6 @@ async def probe_listings(market_hash_name: str, login: bool) -> bool:
             state["cooldown_until"] = max(state["cooldown_until"], time.time() + PROBE_PAUSE_SECONDS)
             await _persist_cooldown("listings")
         return False
-    listings_login = login
     steam_pace.note_ok()
     await reset_cooldown("listings")
     return True
