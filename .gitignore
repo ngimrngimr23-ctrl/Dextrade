@@ -21,6 +21,7 @@ market_watch_local_*
 steam_login_local.*
 owner_local.json
 steam_pace_local.*
+scan_digest_local.*
 
 # Кэши, которые бот скачивает/собирает сам при работе
 sticker_catalog_cache.json

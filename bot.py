@@ -205,6 +205,7 @@ import dips
 import price_history
 import logsetup
 import logship
+import scan_digest
 import scan_errors
 import scan_profile
 import proxy_pool
@@ -2789,11 +2790,10 @@ async def _run_watchlist_scan_body(
             try:
                 await fetch_all_listings(plan[0][0], 1)
                 log.info("watchlist: Steam снова отдаёт лоты")
+                await _notify_steam_open(bot, chat_id)
             except SteamRateLimited as e:
                 log.warning("watchlist: Steam ещё не отдаёт лоты: %s", e)
-                last = _last_stop_notice.get(chat_id, float("-inf"))
-                if mode != SCAN_CYCLE or time.monotonic() - last >= STOP_NOTICE_EVERY_SECONDS:
-                    _last_stop_notice[chat_id] = time.monotonic()
+                if scan_digest.set_closed(chat_id, True) or mode != SCAN_CYCLE:
                     await bot.send_message(
                         chat_id=chat_id,
                         text="⏸ Steam ещё не отдаёт лоты. Проверяю примерно раз в 40 минут и напишу, когда откроет.")
@@ -2804,8 +2804,10 @@ async def _run_watchlist_scan_body(
             books = await _read_books(chat_id, plan, hot_names, settings, stopped is not None)
         except SteamRateLimited as e:
             log.warning("watchlist: chat_id=%s стаканы недоступны: %s", chat_id, e)
-            if mode != SCAN_CYCLE:
-                await bot.send_message(chat_id=chat_id, text=f"⏸ Скан остановлен: {e}")
+            if scan_digest.set_closed(chat_id, True) or mode != SCAN_CYCLE:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=scan_errors.scrub(f"⏸ Steam не отдаёт цены, скан остановлен: {e}"))
             return None
         for name, exc in books.errors:
             stats.note_error(name, exc)
@@ -3106,10 +3108,8 @@ async def _run_watchlist_scan_body(
             # steam_client, но сюда приходит ЛЮБОЕ исключение SteamRateLimited,
             # в том числе из мест, куда чистку однажды забудут добавить. Один
             # пароль от прокси так уже уехал в переписку.
-            # Автоскан упирается в ту же стену каждые несколько минут — пишем раз в час.
-            last = _last_stop_notice.get(chat_id, float("-inf"))
-            if mode != SCAN_CYCLE or time.monotonic() - last >= STOP_NOTICE_EVERY_SECONDS:
-                _last_stop_notice[chat_id] = time.monotonic()
+            # Автоскан пишет сразу, но один раз за паузу.
+            if scan_digest.set_closed(chat_id, True) or mode != SCAN_CYCLE:
                 wait = blocking_cooldown() / 60
                 text = (
                     f"⏸ Steam пока не отдаёт лоты: успел открыть {stats.items} предмет(ов). "
@@ -3211,10 +3211,35 @@ def _format_scan_done(report: "WatchlistScanReport") -> str:
     return "\n".join(lines)
 
 
-SCAN_REPORT_EVERY_SECONDS = 60 * 60
-_last_scan_report: dict[int, float] = {}
-_last_stop_notice: dict[int, float] = {}
-STOP_NOTICE_EVERY_SECONDS = 3 * 60 * 60
+async def _notify_steam_open(bot, chat_id: int) -> None:
+    if scan_digest.set_closed(chat_id, False):
+        await bot.send_message(chat_id=chat_id, text="▶️ Steam снова отдаёт лоты, продолжаю скан.")
+
+
+async def _after_auto_scan(bot, chat_id: int, report: "WatchlistScanReport") -> None:
+    """Итог захода — в сводку. Сразу пишем только о настоящих ошибках."""
+    errors = report.profile.errors
+    busy = [e for e in errors if _looks_temporary(e[1])]
+    scan_digest.add(
+        chat_id, items=report.items, lots=report.profile.listings, offers=report.profile.sent,
+        busy=len(busy), progress=report.note.split("\n\nЗа этот заход")[0])
+    # Временные сбои бывают в каждом заходе. Но если не открылось совсем ничего —
+    # это уже не случайность.
+    broken = errors if len(errors) >= 5 and not report.items else [
+        e for e in errors if not _looks_temporary(e[1])]
+    reasons = {reason for reason, _ in scan_errors.group(broken)}
+    if any([scan_digest.new_error(chat_id, reason) for reason in reasons]):
+        lines = scan_errors.summarize(broken, items=report.items + len(errors))
+        await bot.send_message(chat_id=chat_id, text="\n".join(lines).strip())
+
+
+async def scan_digest_job(context: ContextTypes.DEFAULT_TYPE):
+    """Сводка автоскана в 9:00 и 21:00 МСК."""
+    for chat_id in ALLOWED_CHAT_IDS:
+        if await get_watch_paused(chat_id):
+            continue
+        await context.bot.send_message(chat_id=chat_id, text=scan_digest.text(chat_id))
+        scan_digest.reset(chat_id)
 
 
 OWNER_PATH = Path(__file__).parent / "owner_local.json"
@@ -3432,12 +3457,16 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
             log.info("watchlist: chat_id=%s на паузе (/watchpause), пропускаю прогон", chat_id)
             return
         if steam_client.steam_cooldown_remaining("listings") > 0 and await _probe_steam():
-            await context.bot.send_message(chat_id=chat_id, text="▶️ Steam снова отдаёт лоты, продолжаю скан.")
+            await _notify_steam_open(context.bot, chat_id)
         cooldown = blocking_cooldown()
         if cooldown > 0:
             log.info(
                 "watchlist: chat_id=%s пропускает прогон — кулдаун Steam ещё %.0f мин", chat_id, cooldown / 60
             )
+            if scan_digest.set_closed(chat_id, True):
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="⏸ Steam не отдаёт лоты. Проверяю примерно раз в 40 минут и напишу, когда откроет.")
             return
 
         # Заход, начатый под конец ночи, на дневном темпе тянулся бы часами.
@@ -3445,14 +3474,9 @@ async def watchlist_scan_job(context: ContextTypes.DEFAULT_TYPE):
         report = await _run_watchlist_scan(
             context.bot, chat_id,
             stopped=lambda: not context.application.running or time.monotonic() > deadline)
-        # Прогоны теперь идут каждые несколько минут, поэтому пустые итоги шлём не
-        # чаще раза в час; находки приходят сразу своими сообщениями.
-        if report is not None and (
-            report.found_any
-            or time.monotonic() - _last_scan_report.get(chat_id, float("-inf")) >= SCAN_REPORT_EVERY_SECONDS
-        ):
-            _last_scan_report[chat_id] = time.monotonic()
-            await context.bot.send_message(chat_id=chat_id, text=_format_scan_done(report))
+        # Итоги — дважды в день (scan_digest_job); находки уходят сразу своими сообщениями.
+        if report is not None:
+            await _after_auto_scan(context.bot, chat_id, report)
     finally:
         # Планируем следующий прогон только теперь, ПОСЛЕ завершения текущего —
         # так интервал = "N минут после окончания предыдущего", а не "каждые N
@@ -13360,6 +13384,9 @@ async def _on_startup(app: Application):
     if steam_login.load():
         log.info("вход в Steam поднят: %s", steam_login_status())
     app.job_queue.run_repeating(steam_renew_job, interval=30 * 60, first=10, name="steam_renew")
+    for hour in scan_digest.HOURS_MSK:
+        app.job_queue.run_daily(
+            scan_digest_job, time=dt.time(hour, 0, tzinfo=scan_digest.MSK), name=f"scan_digest_{hour}")
     if ALLOWED_CHAT_IDS:
         log.info("доступ: бот отвечает только чатам %s", sorted(ALLOWED_CHAT_IDS))
     else:

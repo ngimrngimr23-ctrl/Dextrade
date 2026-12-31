@@ -45,7 +45,7 @@ BUDGET_START = max(5, envcfg.env_int("STEAM_LOTS_BUDGET", 27))
 BUDGET_MIN = 15
 BUDGET_MAX = 600
 NIGHT_BUDGET_START = 140
-NIGHT_UTC = (22.0, 4.5)      # часы, когда Steam отдаёт лоты охотно (01:00-07:30 МСК)
+NIGHT_UTC = (22.6, 4.5)      # часы, когда Steam отдаёт лоты охотно (01:36-07:30 МСК)
 
 _sent: list[float] = []   # когда ушли запросы за последние сутки
 
