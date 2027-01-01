@@ -2329,6 +2329,11 @@ _TEMPORARY_MARKERS = (
     "timeout",
     "таймаут",
     "временный сбой",
+    # Сбои на стороне сервера (500, 502-504): через минуты проходят сами.
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway time",
 )
 
 
