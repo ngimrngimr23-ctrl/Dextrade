@@ -139,6 +139,10 @@ class WatchState:
         С каких номеров (start) открыть порции, чтобы увидеть всё непросмотренное
         среди DEPTH_LOTS самых дешёвых. low/high — границы цены из настроек чата:
         лот вне их всё равно не пройдёт отбор, и трафик на него не тратим.
+
+        Пока первый проход не закончен, идём только вглубь, дороже уже виденного.
+        Новые дешёвые лоты ждут его конца: иначе каждый заход открывал заново начало
+        списка, и за ночь 2027-01-01 из 12000 открытых лотов проход сдвинулся на 4200.
         """
         rec = self._rec(name)
         now = dict(ladder)
@@ -154,9 +158,16 @@ class WatchState:
             if target > seen.get(price, 0):
                 # Порядок лотов внутри одной цены неизвестен: новый может стоять
                 # где угодно, поэтому открываем цену целиком.
-                (tail if rec["done"] and price > edge else fresh).append((rank, target))
+                (tail if price > edge else fresh).append((rank, target))
 
-        if sum(n for _, n in tail) >= TAIL_MIN_LOTS:
+        enough = sum(n for _, n in tail) >= TAIL_MIN_LOTS
+        # Хвост в пару лотов у самой границы DEPTH_LOTS проход не держит: он сдвигается
+        # каждый день. Короткий список досматриваем до конца.
+        if edge and not enough and (not tail or tail[0][0] >= DEPTH_LOTS - TAIL_MIN_LOTS):
+            rec["done"] = True
+        if not rec["done"]:
+            fresh = tail
+        elif enough:
             fresh += tail
         if not fresh:
             if not tail:

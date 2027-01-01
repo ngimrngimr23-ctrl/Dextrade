@@ -2560,7 +2560,7 @@ class _BookPass(NamedTuple):
     waiting: int        # предметов, которым не хватило лимита порций на прогон
     errors: list        # (предмет, исключение)
     seconds: float
-    left_pages: int = 0  # сколько порций останется после этого захода
+    left_pages: int = 0  # сколько порций широкого скана останется после этого захода
 
 
 # На столько приоритетный предмет обгоняет в очереди обычный.
@@ -2614,13 +2614,15 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
             checked += 1
             watch.set_currency(book.currency)
             ladder = book.sell[:market_watch.DEPTH_LOTS]
-            was_done, touched = watch.is_done(name), watch.is_touched(name)
+            touched = watch.is_touched(name)
             low = bound(settings.min_price, book.currency, 0.98)
             high = bound(settings.max_price, book.currency, 1.02)
             starts = watch.plan(name, ladder, low, high)
+            was_done = watch.is_done(name)  # после plan: он и замечает, что глубже смотреть нечего
             if starts:
                 part = starts if was_done else starts[:1]
-                all_pages += len(starts)
+                if not was_done:
+                    all_pages += len(starts)
                 found.append((0 if was_done else 2 if touched else 1, turn(name),
                               (name, check_stickers, check_floats, ladder, part, book.currency,
                                len(part) == len(starts))))
@@ -2642,18 +2644,20 @@ async def _read_books(chat_id: int, plan: list, hot_names: set, settings: ScanSe
     # 2026-12-30 они забирали весь: 94 порции ушли на одни и те же 36 предметов.
     unfinished = any(rank for rank, _, _ in found)
     later = []
+    wide_pages = 0  # из них — на широкий скан
     for rank, _, job in found:
         if pages + len(job[4]) > (limit // NEW_LOTS_SHARE if unfinished and rank == 0 else limit):
             later.append(job)
             continue
         jobs.append(job)
         pages += len(job[4])
+        wide_pages += len(job[4]) if rank else 0
     for job in later:
         if pages + len(job[4]) <= limit:
             jobs.append(job)
             pages += len(job[4])
     waiting = len(found) - len(jobs)
-    left_pages = all_pages - pages
+    left_pages = all_pages - wide_pages
     refresh = [] if waiting else [
         job for _, job in sorted(stale, key=lambda e: e[0])[:max(0, limit - pages)]]
     jobs += refresh
